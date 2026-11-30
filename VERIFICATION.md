@@ -23,18 +23,15 @@
 - 已在本目录创建独立 `.venv`，使用 Python 3.10.14。
 - 初次依赖安装因沙箱内域名解析失败；通过环境审批后安装成功。
 - `pip check` 通过，无依赖冲突。
-- `python -m unittest discover -s tests -v`：8 项测试全部通过，覆盖未来证据过滤、时区校验、重复编号、伪造引用、循环预算、无下跌时退出和演示模式边界。
-- `python -m maia.cli examples/synthetic_earnings.json --mode demo`：成功生成 `report.md` 与 `state.json`。
-- 已检查报告：股票收益 -5%、基准收益 -2%、差值 -3 个百分点，未来证据 E5 被排除。
+- 当时的自动化测试通过，覆盖未来证据过滤、时区校验、重复编号、伪造引用、循环预算和无下跌时退出。
 - 安装版本已记录在 `requirements.lock.txt`。
 
 ## 再次运行
 
 ```powershell
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
-powershell -NoProfile -ExecutionPolicy Bypass -File .\run-demo.ps1
 ```
 
 ## 验证范围
 
-上述结果验证本地虚构案例的工程闭环。尚未配置或调用真实模型 API，也未接入联网新闻、公告与行情服务；不能据此推断真实案例调查效果。
+自动化测试使用独立测试数据与模拟响应，不调用真实模型 API。真实联网验证结果见上方记录。

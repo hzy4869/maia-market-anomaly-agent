@@ -28,11 +28,10 @@ try {
     Invoke-CheckedPython -Arguments $installArgs
     Invoke-CheckedPython -Arguments @('-m', 'pip', 'check')
     Invoke-CheckedPython -Arguments @('-m', 'unittest', 'discover', '-s', 'tests', '-v')
-    Invoke-CheckedPython -Arguments @('-m', 'maia.cli', 'examples/synthetic_earnings.json', '--mode', 'demo')
     $freeze = & $venvPython -m pip freeze --exclude-editable
     if ($LASTEXITCODE -ne 0) { throw 'Could not record installed dependency versions.' }
     $freeze | Set-Content -LiteralPath (Join-Path $projectRoot 'requirements.lock.txt') -Encoding UTF8
-    Write-Host 'SUCCESS: dependencies installed, all tests passed, demo report generated.' -ForegroundColor Green
+    Write-Host 'SUCCESS: dependencies installed and all tests passed.' -ForegroundColor Green
 } finally {
     Pop-Location
 }

@@ -6,6 +6,10 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 MAX_INITIAL_HYPOTHESES = 5
 MAX_ACTIVE_HYPOTHESES = 8
+GuidanceMetric = Literal["capex", "operating_expenses", "gross_margin"]
+EarningsMetric = Literal["revenue", "eps", "capex", "operating_expenses", "gross_margin"]
+ToolName = Literal["local_search", "market_commentary", "compare_peer_returns",
+                   "check_earnings_expectation", "search_earnings_call"]
 
 
 class Record(BaseModel):
@@ -19,7 +23,11 @@ class Evidence(Record):
     source: str
     url: str = ""
     published_at: datetime
-    kind: Literal["filing", "news", "market", "other"]
+    updated_at: datetime | None = None
+    kind: Literal["filing", "news", "market", "transcript", "other"]
+    channel: str | None = None
+    author: str | None = None
+    period_context: list[str] = Field(default_factory=list)
 
 
 class PriceWindow(Record):
@@ -48,6 +56,7 @@ class Case(Record):
     def validate_case(self):
         timestamps = [self.event_at, self.cutoff_at, self.prices.start_at,
                       self.prices.end_at] + [e.published_at for e in self.evidence]
+        timestamps.extend(e.updated_at for e in self.evidence if e.updated_at is not None)
         if any(t.utcoffset() is None for t in timestamps):
             raise ValueError("All timestamps must include a timezone offset")
         if not self.prices.start_at <= self.event_at <= self.prices.end_at <= self.cutoff_at:
@@ -69,18 +78,47 @@ class Hypothesis(Record):
     supporting_ids: list[str] = Field(default_factory=list)
     opposing_ids: list[str] = Field(default_factory=list)
     missing: list[str] = Field(default_factory=list)
+    support_test: str | None = Field(default=None, max_length=600)
+    weaken_test: str | None = Field(default=None, max_length=600)
 
 
-class HypothesisProposal(Hypothesis):
-    trigger_ids: list[str] = Field(min_length=1, max_length=5)
+class TestableHypothesis(Hypothesis):
     support_test: str = Field(min_length=1, max_length=600)
     weaken_test: str = Field(min_length=1, max_length=600)
+
+    @model_validator(mode="after")
+    def check_tests(self):
+        tests = {" ".join(value.casefold().split()) for value in (self.support_test, self.weaken_test)}
+        if "" in tests or len(tests) != 2:
+            raise ValueError("Provide distinct observations that would support and weaken the hypothesis")
+        return self
+
+
+class HypothesisProposal(TestableHypothesis):
+    trigger_ids: list[str] = Field(min_length=1, max_length=5)
 
 
 class SearchRequest(Record):
     query: str = Field(min_length=1)
     reason: str
     hypothesis_id: str | None = None
+    test: Literal["support", "weaken"] | None = None
+    tool: ToolName = "local_search"
+    time_window: Literal["reaction", "pre_event_expectations"] = "reaction"
+    metric: EarningsMetric | None = None
+    fiscal_period: str | None = Field(default=None, pattern=r"^(Q[1-4]|FY) 20\d{2}$")
+
+
+class PlannedSearch(SearchRequest):
+    hypothesis_id: str = Field(min_length=1)
+    test: Literal["support", "weaken"]
+
+
+class TestAssessment(Record):
+    search_id: str
+    result: Literal["supports", "weakens", "inconclusive"]
+    reason: str = Field(min_length=1, max_length=400)
+    evidence_ids: list[str] = Field(default_factory=list, max_length=5)
 
 
 class Investigation(Record):
@@ -88,6 +126,12 @@ class Investigation(Record):
     searches: list[SearchRequest] = Field(default_factory=list, max_length=3)
     new_hypotheses: list[HypothesisProposal] = Field(default_factory=list, max_length=3)
     retired_hypothesis_ids: list[str] = Field(default_factory=list, max_length=MAX_ACTIVE_HYPOTHESES)
+    test_assessments: list[TestAssessment] = Field(default_factory=list, max_length=3)
+
+
+class PlannedInvestigation(Investigation):
+    hypotheses: list[TestableHypothesis] = Field(default_factory=list, max_length=MAX_ACTIVE_HYPOTHESES)
+    searches: list[PlannedSearch] = Field(default_factory=list, max_length=3)
 
 
 class Conclusion(Record):

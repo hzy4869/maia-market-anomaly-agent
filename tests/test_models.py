@@ -3,12 +3,11 @@ from pathlib import Path
 
 from maia.models import Case
 from maia.providers import LocalEvidenceStore
-from maia.reasoning import DemoReasoner
 
 
 class OfflineComponentTests(unittest.TestCase):
     def setUp(self):
-        fixture = Path(__file__).resolve().parents[1] / "examples" / "synthetic_earnings.json"
+        fixture = Path(__file__).with_name("fixtures") / "earnings_case.json"
         self.case = Case.model_validate_json(fixture.read_text(encoding="utf-8"))
 
     def test_future_positive_claim_is_rejected(self):
@@ -27,22 +26,10 @@ class OfflineComponentTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             Case.model_validate(raw)
 
-    def test_retrieval_and_demo_reasoning_contract(self):
+    def test_local_retrieval_starts_with_the_positive_disclosure(self):
         provider = LocalEvidenceStore()
-        initial = provider.initial(self.case)
-        self.assertEqual([e.id for e in initial], ["E1"])
-        first = DemoReasoner().investigate(self.case, initial, {}, 0)
-        candidates = [e for q in first.searches for e in provider.search(self.case, q.query)]
-        allowed = list({e.id: e for e in initial + candidates
-                        if e.published_at <= self.case.cutoff_at}.values())
-        final = DemoReasoner().investigate(self.case, allowed, {}, 1)
-        self.assertEqual(final.hypotheses[0].supporting_ids, ["E2"])
-        self.assertNotIn("E5", [e.id for e in allowed])
-
-    def test_scripted_demo_rejects_real_cases(self):
-        self.case.synthetic = False
-        with self.assertRaises(ValueError):
-            DemoReasoner().investigate(self.case, [], {}, 0)
+        self.assertEqual([e.id for e in provider.initial(self.case)], ["E1"])
+        self.assertIn("E2", {e.id for e in provider.search(self.case, "margin guidance")})
 
 
 if __name__ == "__main__":

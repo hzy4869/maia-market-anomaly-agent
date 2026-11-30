@@ -2,29 +2,20 @@ import unittest
 from pathlib import Path
 
 from maia.graph import build_graph
-from maia.models import Case, Conclusion, Hypothesis, HypothesisProposal, Investigation, SearchRequest
+from maia.models import Case, Conclusion, Hypothesis, HypothesisProposal, Investigation, SearchRequest, TestAssessment
 from maia.providers import LocalEvidenceStore
-from maia.reasoning import DemoReasoner
 
 
-FIXTURE = Path(__file__).resolve().parents[1] / "examples" / "synthetic_earnings.json"
+FIXTURE = Path(__file__).with_name("fixtures") / "earnings_case.json"
 
 
 class InvestigationTests(unittest.TestCase):
     def setUp(self):
         self.case = Case.model_validate_json(FIXTURE.read_text(encoding="utf-8"))
 
-    def run_graph(self, reasoner=None, case=None, rounds=2):
-        return build_graph(reasoner or DemoReasoner(), LocalEvidenceStore(), rounds).invoke(
+    def run_graph(self, reasoner, case=None, rounds=2):
+        return build_graph(reasoner, LocalEvidenceStore(), rounds).invoke(
             {"case": case or self.case, "investigation": Investigation()})
-
-    def test_demo_excludes_future_evidence_and_preserves_trace(self):
-        result = self.run_graph()
-        self.assertEqual({e.id for e in result["evidence"]}, {"E1", "E2", "E3", "E4"})
-        self.assertAlmostEqual(result["metrics"]["excess_return"], -0.03)
-        self.assertTrue(any("E5" in x for x in result["audit"]["issues"]))
-        self.assertTrue(any(x["node"] == "countercheck" for x in result["trace"]))
-        self.assertEqual(result["hypothesis_origins"]["H2"]["trigger_ids"], ["E4"])
 
     def test_hypothesis_admission_and_follow_up(self):
         initial = Hypothesis(id="H1", explanation="Sector weakness.")
@@ -75,6 +66,37 @@ class InvestigationTests(unittest.TestCase):
         self.assertEqual(result["investigation"].hypotheses[0].supporting_ids, [])
         self.assertFalse(result["audit"]["citation_ids_valid"])
 
+    def test_empty_search_leaves_budget_to_replan_and_assess_new_evidence(self):
+        hypothesis = Hypothesis(id="H1", explanation="An unexpected reduction in margin guidance.",
+                                support_test="Guidance fell below pre-event expectations.",
+                                weaken_test="Guidance met pre-event expectations.")
+        search = SearchRequest(query="margin guidance", reason="Look for dated expectations.",
+                               hypothesis_id="H1", test="support", time_window="pre_event_expectations")
+
+        class RevisingReasoner:
+            def investigate(inner, *args):
+                return Investigation(hypotheses=[hypothesis], searches=[search])
+
+            def revise(inner, case, evidence, metrics, round_number, previous, new_ids, known, *,
+                       critique=False, search_results=()):
+                self.assertEqual(search_results[0]["result"], "no_new_evidence")
+                if round_number == 1:
+                    return Investigation(hypotheses=[hypothesis], searches=[
+                        search.model_copy(update={"time_window": "reaction",
+                                                  "reason": "Check the actual forecast in the filing."})
+                    ])
+                return Investigation(hypotheses=[hypothesis], test_assessments=[
+                    TestAssessment(search_id="R2-Q1", result="supports", reason="Unrelated evidence.",
+                                   evidence_ids=["E4"])
+                ])
+
+        result = self.run_graph(RevisingReasoner())
+        first, second = result["search_results"]
+        self.assertEqual(first["evidence_ids"], [])
+        self.assertIn("E2", second["new_evidence_ids"])
+        self.assertEqual(second["result"], "unassessed")
+        self.assertIn("R2-Q1: assessment lacks a reason or valid search evidence", result["audit"]["issues"])
+
     def test_no_price_decline_skips_reasoner(self):
         class MustNotRun:
             def investigate(self, *args):
@@ -90,13 +112,20 @@ class InvestigationTests(unittest.TestCase):
             ("H9", ["E2"]), ("H1", ["E2", "E5"]), ("H1", ["E4"]), (None, ["E2"]),
         ]:
             with self.subTest(hypothesis_id=hypothesis_id, evidence_ids=evidence_ids):
-                class InvalidConclusion(DemoReasoner):
+                class InvalidConclusion:
+                    def investigate(self, *args):
+                        return Investigation(hypotheses=[
+                            Hypothesis(id="H1", explanation="Weaker guidance.", supporting_ids=["E2"])
+                        ])
+
                     def conclude(self, *args):
                         return Conclusion(status="inconclusive", hypothesis_id=hypothesis_id,
                                           evidence_ids=evidence_ids, summary="Claim.",
                                           key_gap="Historical expectations.")
 
-                result = self.run_graph(InvalidConclusion())
+                result = build_graph(InvalidConclusion(), LocalEvidenceStore(all_initial=True)).invoke(
+                    {"case": self.case, "investigation": Investigation()}
+                )
                 self.assertEqual(result["conclusion"].status, "inconclusive")
                 self.assertIsNone(result["conclusion"].hypothesis_id)
                 self.assertIn("Conclusion rejected: invalid hypothesis or evidence reference.",

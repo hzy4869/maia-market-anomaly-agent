@@ -1,6 +1,6 @@
 {
-  "case_id": "synthetic_earnings",
-  "ticker": "DEMO",
+  "case_id": "test_earnings",
+  "ticker": "TEST",
   "synthetic": true,
   "event_at": "2026-10-20T16:30:00+00:00",
   "cutoff_at": "2026-10-21T10:00:00+00:00",
