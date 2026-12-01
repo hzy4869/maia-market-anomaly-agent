@@ -43,11 +43,12 @@ _SEGMENT = re.compile(r"\b(?:segment|data cent(?:er|re)|automotive|advertising|s
 _EPS = re.compile(r"\b(?:eps|(?:earnings|net income|loss) per (?:\w+ )?share)\b", re.I)
 _SCALE = {"b": Decimal("1e9"), "bn": Decimal("1e9"), "billion": Decimal("1e9"),
           "m": Decimal("1e6"), "mn": Decimal("1e6"), "million": Decimal("1e6")}
-GUIDANCE_METRICS = ("capex", "operating_expenses", "gross_margin")
+GUIDANCE_METRICS = ("capex", "operating_expenses", "gross_margin", "revenue_guidance")
 _GUIDANCE_LABELS = {
     "capex": re.compile(r"\b(?:capital expenditures?|capital spending|capex)\b", re.I),
     "operating_expenses": re.compile(r"\b(?:(?:total |operating )expenses?|opex)\b", re.I),
     "gross_margin": re.compile(r"\bgross margins?\b", re.I),
+    "revenue_guidance": _CONSOLIDATED_REVENUE,
 }
 _GUIDANCE_PERIOD = re.compile(r"\b(?:FY\s*|(?:fiscal year|full[- ]year)\s+)(20\d{2})\b", re.I)
 _GUIDANCE = re.compile(r"\b(?:outlook|guidance|expect\w*|anticipat\w*|forecast\w*|project\w*|will)\b", re.I)
@@ -200,23 +201,31 @@ def issuer_guidance_candidates(evidence, metric, period):
             if label is None:
                 continue
             amount = amount_pattern.search(text, label.end())
-            if amount is None or not _GUIDANCE.search(text[:amount.start()]):
+            if amount is None:
+                continue
+            triggers = list(_GUIDANCE.finditer(text[:amount.start()]))
+            if not triggers:
+                continue
+            before_label = [trigger for trigger in triggers if trigger.start() < label.start()]
+            start = before_label[-1].start() if before_label else label.start()
+            if re.search(r"\b(?:not|never|cannot|no longer)\s*$", text[max(0, start - 25):start], re.I):
                 continue
             paired = _PAIRED_MARGIN.search(text) if metric == "gross_margin" else None
             if paired:
                 values = [paired["gaap"], paired["adjusted"]]
-                quote = text[:paired.end()].strip()
+                quote = text[min(start, paired.start()):paired.end()].strip()
                 metric_label = "GAAP and non-GAAP gross margins"
                 if metric_label not in quote:
                     continue
             else:
                 values = [amount[0].strip()]
-                quote = text[:amount.end()].strip()
                 metric_label = label[0]
                 if metric == "gross_margin":
                     basis = re.search(r"(?:non[ -]?GAAP|GAAP|adjusted)\s*$", text[:label.start()], re.I)
                     if basis:
+                        start = min(start, basis.start())
                         metric_label = text[basis.start():label.end()]
+                quote = text[start:amount.end()].strip()
             if len(quote) > 550 or _PAST_GUIDANCE.search(quote):
                 continue
             candidates.extend(EarningsFigure(evidence_id=item.id, side="actual", metric=metric,
@@ -230,6 +239,8 @@ def issuer_guidance_candidates(evidence, metric, period):
 def _verify_guidance(figure, source, body, quote, label):
     if not quote or not label or quote not in body or label not in quote or not _GUIDANCE_LABELS[figure.metric].search(label):
         return None, "unverified_metric_quote"
+    if figure.metric == "revenue_guidance" and _SEGMENT.search(quote):
+        return None, "unverified_metric_basis"
     periods = _forward_periods(_text(figure.period_quote))
     if len(periods) != 1:
         return None, "unverified_guidance_period"

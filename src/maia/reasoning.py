@@ -22,6 +22,10 @@ class APIReasoner:
     allow_search = True
     allow_market_commentary = False
     tool_catalog = None
+    quant_first = False
+    replay_menu = None
+    reserved_replay_action = None
+    require_contrast = False
 
     _EARNINGS_INTERPRETATION = (
         " Use earnings_checks to compare competing explanations. Treat beat, miss and in_line as"
@@ -65,6 +69,13 @@ class APIReasoner:
             system += self._EARNINGS_INTERPRETATION
         if not self.allow_search:
             system += " Search is disabled. Set searches to an empty array."
+        elif self.replay_menu is not None:
+            system += (
+                " Select at most ONE action per round from this frozen menu: " + json.dumps(self.replay_menu)
+                + " Include the exact action_id and its tool, and provide a query and a reason."
+                  " The server takes all execution parameters from the frozen action. Do not repeat an action."
+                  " Select the most useful test given the observed results, which can include missing evidence."
+            )
         elif self.tool_catalog is not None:
             system += (
                 " Select at most ONE tool per round. Pick the test most likely to distinguish active hypotheses."
@@ -74,6 +85,8 @@ class APIReasoner:
                   " and, for guidance, fiscal_period. Use the actual issuer forecast range and exact analyst"
                   " comparator only when the tool verifies them. If a tool returns missing or incompatible data,"
                   " consider switching tools or testing a different hypothesis. A peer comparison is descriptive."
+                  " For estimate_abnormal_return, treat the selected model's residual and historical rank as"
+                  " descriptive. Model disagreement or factor moves beyond the fit range limit interpretation."
             )
         elif self.allow_market_commentary:
             system += (
@@ -92,6 +105,20 @@ class APIReasoner:
                 " Link every search to a live hypothesis_id and to test='support' or 'weaken',"
                 " whichever condition is being probed. In reason, explain what the query can distinguish."
                 " Order searches by ability to resolve the most important unresolved differences."
+            )
+        if self.quant_first and "revision" not in payload:
+            system += (" The first tool call is reserved for the program's abnormal-return estimate. "
+                       "Form testable hypotheses now. Leave searches empty until the result arrives.")
+        if self.reserved_replay_action is not None and "revision" not in payload:
+            system += (" The experimental protocol schedules the same first action in every arm. "
+                       "Form hypotheses and leave searches empty until its outcome arrives.")
+        if self.require_contrast:
+            system += (
+                " Every proposed action must include contrast. Set alternative_hypothesis_id to a different"
+                " active explanation. Set expected_if_primary and expected_if_alternative to two distinct,"
+                " observable results this action can return if those explanations hold. Write them before"
+                " the action runs, then compare the returned observation to both. When no plausible action"
+                " can distinguish candidates, leave searches empty. Missing evidence resolves neither hypothesis."
             )
         if "revision" in payload:
             system += (
@@ -120,7 +147,8 @@ class APIReasoner:
             system += (f" Put at most {MAX_INITIAL_HYPOTHESES} initial candidates in hypotheses"
                        " and leave new_hypotheses empty.")
         investigation = self._request_json(system, payload, PlannedInvestigation, 4500)
-        if not self.allow_search:
+        if not self.allow_search or ((self.quant_first or self.reserved_replay_action is not None)
+                                     and "revision" not in payload):
             investigation.searches = []
         return investigation
 
@@ -210,6 +238,8 @@ class APIReasoner:
                 " are unresolved, not counterevidence. Guidance above or below a forecast refers to the"
                 " numeric range only. Describe raw peer spreads and co-movement without calling returns"
                 " an idiosyncratic residual or claiming a sector factor caused any part of the drop."
+                " A fitted event-study residual measures departure from a benchmark model. It cannot identify"
+                " a cause. Compare both fitted model estimates when available and flag extrapolation."
                 " Do not claim unverified comparisons."
             )
         return self._request_json(

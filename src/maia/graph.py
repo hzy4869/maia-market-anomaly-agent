@@ -6,11 +6,12 @@ from langgraph.graph import END, START, StateGraph
 
 from .commentary import MarketCommentarySearch
 from .earnings import GUIDANCE_METRICS, reported_period
-from .investigation_tools import SPECIALIZED_TOOLS, run_earnings_check
+from .investigation_tools import FIXED_SEQUENCE, SPECIALIZED_TOOLS, run_earnings_check
 from .models import (MAX_ACTIVE_HYPOTHESES, MAX_INITIAL_HYPOTHESES, Case, Conclusion,
                      Evidence, Hypothesis, Investigation, SearchRequest)
 from .providers import EvidenceProvider
 from .reasoning import Reasoner
+from .routing import choose_action, choose_calibrated_action
 
 
 class State(TypedDict, total=False):
@@ -36,7 +37,9 @@ def _normalized(text: str) -> str:
 
 
 def _search_key(request) -> str:
-    if request.tool == "compare_peer_returns":
+    if request.action_id:
+        return f"replay:{request.action_id}"
+    if request.tool in {"compare_peer_returns", "estimate_abnormal_return"}:
         return request.tool
     if request.tool == "check_earnings_expectation":
         return f"{request.tool}:{request.metric}:{request.fiscal_period}"
@@ -76,7 +79,7 @@ def _assess_searches(search_results, assessments, issues):
     return [updates.get(item["id"], item) for item in search_results], list(updates.values())
 
 
-def _apply_investigation(s, result, node, *, allowed_tools, max_actions):
+def _apply_investigation(s, result, node, *, allowed_tools, max_actions, replay, require_contrast):
     round_number = s["round"]
     origins = dict(s["hypothesis_origins"])
     previous = {h.id: h for h in s["investigation"].hypotheses}
@@ -154,19 +157,37 @@ def _apply_investigation(s, result, node, *, allowed_tools, max_actions):
     searches = []
     seen_queries = set(s["searched_queries"])
     for request in result.searches:
+        if replay is not None:
+            action = replay.action(request.action_id)
+            if action is None:
+                issues.append("Skipped search without an available replay action ID.")
+                continue
+            request = action.request.model_copy(update={key: getattr(request, key) for key in
+                ("hypothesis_id", "test", "reason", "action_id", "contrast")})
+        elif request.action_id is not None:
+            issues.append("Skipped replay action in a live investigation.")
+            continue
+        contrast = request.contrast
         key = _search_key(request)
         if (request.hypothesis_id is not None or round_number > 0) and request.hypothesis_id not in active:
             issues.append(f"Skipped search without an active hypothesis: {request.query}")
         elif request.test and (request.hypothesis_id is None or
                                not getattr(active[request.hypothesis_id], f"{request.test}_test")):
             issues.append(f"Skipped search without a matching test: {request.query}")
+        elif require_contrast and (
+            contrast is None or request.hypothesis_id not in active
+            or contrast.alternative_hypothesis_id not in active
+            or contrast.alternative_hypothesis_id == request.hypothesis_id
+            or len({_normalized(contrast.expected_if_primary), _normalized(contrast.expected_if_alternative)} - {""}) != 2
+        ):
+            issues.append(f"Skipped search without distinct predicted outcomes for two active hypotheses: {request.query}")
         elif request.tool not in allowed_tools:
             issues.append(f"Tool unavailable in this run: {request.tool}")
-        elif request.tool == "check_earnings_expectation" and (
+        elif replay is None and request.tool == "check_earnings_expectation" and (
             request.metric is None or (request.metric in GUIDANCE_METRICS and request.fiscal_period is None)
         ):
             issues.append("Earnings comparison requires a metric and guidance also requires a fiscal period.")
-        elif request.tool == "search_earnings_call" and (
+        elif replay is None and request.tool == "search_earnings_call" and (
             request.fiscal_period is None or not request.fiscal_period.startswith("Q")
         ):
             issues.append("Earnings-call search requires a reported fiscal quarter.")
@@ -196,9 +217,19 @@ def _apply_investigation(s, result, node, *, allowed_tools, max_actions):
 def build_graph(reasoner: Reasoner, provider: EvidenceProvider, max_rounds: int = 2,
                 countercheck: bool = True, *, synthesize: bool = True,
                 commentary: MarketCommentarySearch | None = None, earnings_check: bool = False,
-                earnings_previews: MarketCommentarySearch | None = None, tools=None, tool_policy=None):
+                earnings_previews: MarketCommentarySearch | None = None, tools=None, tool_policy=None,
+                replay=None, replay_first_action=None, routing_prior=None):
     if not 0 <= max_rounds <= 3:
         raise ValueError("max_rounds must be between 0 and 3")
+    if tool_policy in {"gap-aware", "calibrated"} and replay is None:
+        raise ValueError("Budgeted routing needs a frozen action menu.")
+    if tool_policy == "calibrated":
+        if routing_prior is None:
+            raise ValueError("Calibrated routing needs a tool reliability profile.")
+        routing_prior.check_unseen(replay.case)
+    first_replay_packet = replay.action(replay_first_action) if replay and replay_first_action else None
+    if replay_first_action is not None and first_replay_packet is None:
+        raise ValueError("The specified opening action is absent from the replay tape")
 
     def accept(case, candidates, existing):
         kept = {e.id: e for e in existing}
@@ -245,14 +276,49 @@ def build_graph(reasoner: Reasoner, provider: EvidenceProvider, max_rounds: int 
         allowed = {"local_search", "market_commentary"} if not tool_policy or commentary else {"local_search"}
         if tools is not None:
             allowed.update(tools.catalog(s["case"]))
-        return _apply_investigation(s, result, node, allowed_tools=allowed, max_actions=1 if tool_policy else 3)
+        if replay is not None:
+            allowed = {action.request.tool for action in replay.actions}
+        return _apply_investigation(s, result, node, allowed_tools=allowed, max_actions=1 if tool_policy else 3,
+                                    replay=replay, require_contrast=tool_policy == "contrastive")
 
     def fixed_requests(s):
         index = s["round"]
-        name = SPECIALIZED_TOOLS[index]
+        name = FIXED_SEQUENCE[index]
         defaults = ["Compare sector and peer returns", "Check revenue and EPS", "Search the call for the outlook"]
         return [SearchRequest(tool=name, query=defaults[index], reason="Fixed comparison sequence",
                               fiscal_period=reported_period(s["case"]) if index == 2 else None)]
+
+    def planned_requests(s):
+        if first_replay_packet is not None and not s["round"]:
+            return [first_replay_packet.request.model_copy(update={
+                "action_id": first_replay_packet.id, "reason": "Controlled opening action shared by both policies."
+            })], None
+        if tool_policy in {"gap-aware", "calibrated"}:
+            planned = s["investigation"].searches
+            proposal = planned[0] if planned else None
+            nomination = proposal.action_id if proposal else None
+            menu = [(packet.id, packet.request) for packet in replay.actions]
+            remaining = max_rounds - s["round"]
+            if tool_policy == "calibrated":
+                action_id, decision = choose_calibrated_action(
+                    menu, s["search_results"], remaining, routing_prior, nomination,
+                )
+            else:
+                action_id, decision = choose_action(menu, s["search_results"], remaining, nomination)
+            if action_id is None:
+                return [], decision
+            if action_id == nomination:
+                return [proposal], decision
+            request = replay.action(action_id).request.model_copy(update={
+                "action_id": action_id, "reason": "Budgeted selection closes an open evidence question."
+            })
+            return [request], decision
+        if tool_policy == "fixed":
+            return fixed_requests(s), None
+        if tool_policy == "quant-first" and not s["round"]:
+            return [SearchRequest(tool="estimate_abnormal_return", query="Measure the abnormal event return",
+                                  reason="Quant-first policy establishes the historical benchmark before follow-up.")], None
+        return s["investigation"].searches, None
 
     def revise(s, *, critique=False):
         return reasoner.revise(s["case"], s["evidence"], s["metrics"], s["round"],
@@ -270,10 +336,13 @@ def build_graph(reasoner: Reasoner, provider: EvidenceProvider, max_rounds: int 
         candidates = []
         tool_results = []
         commentary_attempts = []
-        requests = fixed_requests(s) if tool_policy == "fixed" else s["investigation"].searches
+        requests, routing_decision = planned_requests(s)
         for request in requests:
             tool_result = {}
-            if request.tool == "local_search":
+            if replay is not None:
+                action = replay.action(request.action_id)
+                found, attempts, tool_result = action.evidence, action.attempts, action.result
+            elif request.tool == "local_search":
                 found, attempts = provider.search(s["case"], request.query), []
                 if request.time_window == "pre_event_expectations":
                     found = [item for item in found if item.published_at < s["case"].event_at]
@@ -307,6 +376,7 @@ def build_graph(reasoner: Reasoner, provider: EvidenceProvider, max_rounds: int 
             results.append({"id": f"R{round_number}-Q{index}", **request.model_dump(mode="json"),
                             "condition": condition, "evidence_ids": ids, "new_evidence_ids": new,
                             "result": "pending" if awaiting_assessment else "no_new_evidence",
+                            **({"routing_decision": routing_decision} if routing_decision is not None else {}),
                             **({"tool_result": tool_result} if tool_result else {})})
         return {"evidence": evidence, "warnings": s["warnings"] + warnings,
                 "retrieved_new": bool(new_ids), "new_evidence_ids": new_ids,
@@ -413,8 +483,7 @@ def build_graph(reasoner: Reasoner, provider: EvidenceProvider, max_rounds: int 
         ]}
 
     def route(s):
-        has_request = tool_policy == "fixed" or bool(s["investigation"].searches)
-        return "retrieve" if has_request and s["round"] < max_rounds else "review"
+        return "retrieve" if s["round"] < max_rounds and planned_requests(s)[0] else "review"
 
     def after_retrieval(s):
         can_replan = hasattr(reasoner, "revise") and s["round"] < max_rounds

@@ -11,6 +11,16 @@ from pydantic import AwareDatetime, Field, model_validator
 from .models import Case, Evidence, PriceWindow, Record
 
 
+PEER_GROUPS = {
+    "NVDA": ("SOXX", ("AMD", "AVGO")),
+    "TSLA": ("CARZ", ("GM", "F")),
+    "META": ("XLC", ("GOOGL", "SNAP")),
+    "GOOGL": ("XLC", ("META", "SNAP")),
+    "AMZN": ("XLY", ("WMT", "EBAY")),
+    "MSFT": ("XLK", ("ORCL", "CRM")),
+}
+
+
 class FilingReference(Record):
     cik: int = Field(gt=0, le=9_999_999_999)
     accession: str = Field(pattern=r"^[0-9]{10}-[0-9]{2}-[0-9]{6}$")

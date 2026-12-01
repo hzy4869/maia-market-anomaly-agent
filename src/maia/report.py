@@ -106,6 +106,18 @@ def render_steps(state: State | None = None, discovery: dict | None = None) -> s
                         details.append(f"  - Tool outcome: **{output['status']}**")
                         if output.get("reason"):
                             details.append(f"  - {output['reason']}")
+                    if contrast := result.get("contrast"):
+                        details.append(f"  - Predicted for {target}: {contrast['expected_if_primary']}")
+                        details.append(f"  - Predicted for {contrast['alternative_hypothesis_id']}: "
+                                       f"{contrast['expected_if_alternative']}")
+                    if routing := result.get("routing_decision"):
+                        calibrated = routing.get("policy") == "calibrated"
+                        gain_key = "expected_gain" if calibrated else "achievable_gain"
+                        ranked = ", ".join(f"{item['action_id']}={item[gain_key]}" for item in routing["candidates"])
+                        gain_label = "expected" if calibrated else "projected"
+                        nomination = routing["model_nomination"] or "none"
+                        details.append(f"  - Budgeted routing: selected {routing['selected']}; "
+                                       f"model proposed {nomination}; {gain_label} coverage gains {ranked}.")
                 steps.append(("SEARCH", f"Run follow-up searches · round {round_number}", details))
             elif node == "review":
                 steps.append(("REVIEW", "Audit citations and open searches", [
@@ -133,7 +145,7 @@ def render_earnings(earnings: dict, heading="Earnings surprise verification") ->
         lines += [f"Extraction unavailable: {earnings['extraction_error']}", ""]
     for check in earnings["checks"]:
         metric = {"revenue": "Total revenue", "eps": "EPS", "capex": "Capital expenditures guidance",
-                  "operating_expenses": "Operating expenses guidance",
+                  "operating_expenses": "Operating expenses guidance", "revenue_guidance": "Revenue guidance",
                   "gross_margin": "Gross margin guidance"}[check["metric"]]
         status = check["status"].replace("_", " ")
         estimate = check.get("estimate")
@@ -209,6 +221,35 @@ def render_peers(result: dict, search_id: str) -> list[str]:
     return lines
 
 
+def render_event_study(result: dict, search_id: str) -> list[str]:
+    labels = {"raw_market_adjusted": "Stock minus market", "market_ols": "Market model",
+              "market_sector_ols": "Market + sector model", "market_peer_ols": "Market + peer basket model"}
+    peers = ", ".join(result["peers_used"]) or "unavailable"
+    lines = [f"## Quantitative event study · {search_id}", "",
+             f"Window {result['event_window'][0]} to {result['event_window'][1]}. "
+             f"Observed return **{result['event_stock_return']:+.2%}**. "
+             f"Market proxy {result['market']}, sector proxy {result['sector_used'] or 'unavailable'}, "
+             f"peer basket {peers}.", "",
+             "| Specification | Expected return | Abnormal return | Pre-event selection MAE | "
+             "Pre-event reference residuals ≤ event |",
+             "| --- | ---: | ---: | ---: | ---: |"]
+    for key, row in result["models"].items():
+        label = labels[key] + (" (selected)" if key == result["selected_model"] else "")
+        lines.append(f"| {label} | {row['expected_return']:+.2%} | {row['abnormal_return']:+.2%} | "
+                     f"{row['selection_mae']:.2%} | {row['historical_lower_tail_count']}/{result['reference_returns']} |")
+    lines.append("")
+    for sample in ("fit", "selection", "reference"):
+        first, last = result[f"{sample}_window"]
+        lines.append(f"- {sample.capitalize()} window {first} to {last}, {result[f'{sample}_returns']} returns.")
+    selected = result["models"][result["selected_model"]]
+    if selected["outside_fit_range"]:
+        lines.append(f"- The event required extrapolation for {', '.join(selected['outside_fit_range'])}.")
+    if result["ols_direction_agreement"] is False:
+        lines.append("- The fitted models disagree on the direction of the abnormal return.")
+    lines += ["", result["interpretation"], ""]
+    return lines
+
+
 def render_report(state: State, model: str | None = None, discovery: dict | None = None) -> str:
     c, m = state["case"], state["metrics"]
     lines = [f"# MAIA Investigation: {c.ticker}", "",
@@ -252,6 +293,8 @@ def render_report(state: State, model: str | None = None, discovery: dict | None
                 lines += [render_earnings(output, f"Earnings comparison · {request['id']}"), ""]
             elif request["tool"] == "compare_peer_returns" and output.get("quotes"):
                 lines += render_peers(output, request["id"])
+            elif request["tool"] == "estimate_abnormal_return" and output["status"] == "compared":
+                lines += render_event_study(output, request["id"])
     lines += ["## Candidate explanations", ""]
     hypotheses = state["investigation"].hypotheses
     # Evidence-count ordering is transparent; it is not a calibrated confidence score.

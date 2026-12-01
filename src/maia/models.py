@@ -6,10 +6,10 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 MAX_INITIAL_HYPOTHESES = 5
 MAX_ACTIVE_HYPOTHESES = 8
-GuidanceMetric = Literal["capex", "operating_expenses", "gross_margin"]
-EarningsMetric = Literal["revenue", "eps", "capex", "operating_expenses", "gross_margin"]
+GuidanceMetric = Literal["capex", "operating_expenses", "gross_margin", "revenue_guidance"]
+EarningsMetric = Literal["revenue", "eps", "capex", "operating_expenses", "gross_margin", "revenue_guidance"]
 ToolName = Literal["local_search", "market_commentary", "compare_peer_returns",
-                   "check_earnings_expectation", "search_earnings_call"]
+                   "check_earnings_expectation", "search_earnings_call", "estimate_abnormal_return"]
 
 
 class Record(BaseModel):
@@ -98,6 +98,12 @@ class HypothesisProposal(TestableHypothesis):
     trigger_ids: list[str] = Field(min_length=1, max_length=5)
 
 
+class TestContrast(Record):
+    alternative_hypothesis_id: str = Field(min_length=1)
+    expected_if_primary: str = Field(min_length=1, max_length=400)
+    expected_if_alternative: str = Field(min_length=1, max_length=400)
+
+
 class SearchRequest(Record):
     query: str = Field(min_length=1)
     reason: str
@@ -107,6 +113,8 @@ class SearchRequest(Record):
     time_window: Literal["reaction", "pre_event_expectations"] = "reaction"
     metric: EarningsMetric | None = None
     fiscal_period: str | None = Field(default=None, pattern=r"^(Q[1-4]|FY) 20\d{2}$")
+    action_id: str | None = None
+    contrast: TestContrast | None = None
 
 
 class PlannedSearch(SearchRequest):

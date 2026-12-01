@@ -12,25 +12,20 @@ import httpx
 from .commentary import MarketCommentarySearch
 from .earnings import (GUIDANCE_METRICS, EarningsExtraction, compare_earnings,
                        issuer_guidance_candidates, reported_period)
-from .market import daily_closes
+from .event_study import SOURCE, collect_event_history, evaluate_event
+from .market import PEER_GROUPS, daily_closes
 from .models import Evidence
 
 
-PEER_GROUPS = {
-    "NVDA": ("SOXX", ("AMD", "AVGO")),
-    "TSLA": ("CARZ", ("GM", "F")),
-    "META": ("XLC", ("GOOGL", "SNAP")),
-    "GOOGL": ("XLC", ("META", "SNAP")),
-    "AMZN": ("XLY", ("WMT", "EBAY")),
-    "MSFT": ("XLK", ("ORCL", "CRM")),
-}
 EASTERN = ZoneInfo("America/New_York")
 FMP_TRANSCRIPT_URL = "https://financialmodelingprep.com/stable/earning-call-transcript"
-SPECIALIZED_TOOLS = ("compare_peer_returns", "check_earnings_expectation", "search_earnings_call")
+FIXED_SEQUENCE = ("compare_peer_returns", "check_earnings_expectation", "search_earnings_call")
+SPECIALIZED_TOOLS = (*FIXED_SEQUENCE, "estimate_abnormal_return")
 GUIDANCE_TERMS = {
     "capex": "capital expenditures capex outlook",
     "operating_expenses": "operating expenses guidance outlook",
     "gross_margin": "gross margin GAAP non GAAP guidance",
+    "revenue_guidance": "total revenue guidance outlook",
 }
 
 
@@ -82,9 +77,14 @@ class InvestigationTools:
 
     def catalog(self, case):
         tools = {"check_earnings_expectation": "Check a dated estimate against the SEC release. "
-                 "Set metric to revenue, eps, capex, operating_expenses or gross_margin. "
+                 "Set metric to revenue, eps, revenue_guidance, capex, operating_expenses or gross_margin. "
+                 "Use revenue for reported results and revenue_guidance for an upcoming quarter. "
                  "Set fiscal_period to Qn YYYY or FY YYYY when established from the case. "
-                 "For guidance, use the period being guided, not the period just reported."}
+                 "For guidance, use the period being guided, not the period just reported.",
+                 "estimate_abnormal_return": "Use when testing whether the stock moved unusually after "
+                 "accounting for historical sensitivity to the benchmark. Compares a raw spread with models "
+                 "using the market and, where available, the sector ETF or a target-excluding peer basket. "
+                 "Pre-event validation selects the benchmark. No additional parameters. Does not identify cause."}
         if case.ticker in PEER_GROUPS:
             sector, peers = PEER_GROUPS[case.ticker]
             tools["compare_peer_returns"] = f"Compare same-window closes against {sector} and {', '.join(peers)}."
@@ -96,9 +96,17 @@ class InvestigationTools:
     def execute(self, case, request, existing):
         if request.tool == "compare_peer_returns":
             return self.compare_peer_returns(case)
+        if request.tool == "estimate_abnormal_return":
+            return self.estimate_abnormal_return(case)
         if request.tool == "search_earnings_call":
             return self.search_earnings_call(case, request.fiscal_period, request.query)
         if request.tool == "check_earnings_expectation":
+            reported = reported_period(case)
+            if (request.metric in {"revenue", "eps"} and request.fiscal_period
+                    and reported and request.fiscal_period != reported):
+                return [], {"status": "reported_period_mismatch", "reported_period": reported,
+                            "reason": "Reported-period metrics must use the disclosed quarter. "
+                                      "Use revenue_guidance for forward revenue."}
             search = MarketCommentarySearch(self.client, self.search_key) if self.search_key else None
             evidence, checks = run_earnings_check(case, self.reasoner, existing, search,
                                                  metric=request.metric, fiscal_period=request.fiscal_period)
@@ -110,6 +118,31 @@ class InvestigationTools:
                       statuses[0] if len(statuses) == 1 else "unresolved")
             return evidence, {"status": status, **checks}
         raise ValueError(f"Unknown investigation tool {request.tool}")
+
+    def estimate_abnormal_return(self, case):
+        sector, peers = PEER_GROUPS.get(case.ticker, (None, ()))
+        history, failures = collect_event_history(case, self.client, sector, peers)
+        result = evaluate_event(case, history, sector, peers)
+        result["fetch_failures"] = failures
+        if result["status"] != "compared":
+            return [], result
+        chosen = result["models"][result["selected_model"]]
+        raw = result["models"]["raw_market_adjusted"]
+        start, end = result["event_window"]
+        text = (
+            f"Close-to-close {start} to {end}. Stock return {result['event_stock_return']:+.2%}; "
+            f"raw market spread {raw['abnormal_return']:+.2%}. "
+            f"Pre-event validation selected {result['selected_model']} (benchmark-implied return "
+            f"{chosen['expected_return']:+.2%}, "
+            f"abnormal return {chosen['abnormal_return']:+.2%}). "
+            f"{chosen['historical_lower_tail_count']} of {result['reference_returns']} prior holdout residuals "
+            f"were at or below the event residual. Factor moves outside the model fit range: "
+            f"{', '.join(chosen['outside_fit_range']) or 'none'}. {result['interpretation']}"
+        )
+        return [Evidence(id=f"EVENT-{case.ticker}-{start}-{end}", kind="market",
+                         title=f"{case.ticker} abnormal return against pre-event models", text=text,
+                         source=SOURCE, published_at=case.prices.end_at,
+                         url=f"https://finance.yahoo.com/quote/{case.ticker}/history/")], result
 
     def compare_peer_returns(self, case):
         config = PEER_GROUPS.get(case.ticker)

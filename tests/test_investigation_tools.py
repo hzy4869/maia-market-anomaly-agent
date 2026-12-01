@@ -154,6 +154,32 @@ class ToolTests(unittest.TestCase):
         self.assertEqual((actual["low"], actual["high"]), ("35000000000", "40000000000"))
         self.assertNotIn("prior", actual["quote"])
 
+    def test_reported_revenue_and_forward_revenue_have_distinct_contracts(self):
+        actual = Evidence(id="FWD", kind="filing", source="Issuer", published_at=self.case.event_at,
+                          title="First Quarter 2026 Results", text="First Quarter 2026 Results. "
+                          "Cash flow was $12.5 billion. •Headcount grew. 1 CFO Outlook "
+                          "We expect second quarter 2026 total revenue to be in the range of $36.5-39 billion.")
+        estimate = Evidence(id="EST", kind="news", source="Analyst preview", title="Q2 2026 outlook",
+                            published_at=self.case.event_at - timedelta(days=1),
+                            text="Analysts expect Q2 2026 total revenue of $37 billion.")
+        case = self.case.model_copy(update={"evidence": [actual, estimate]})
+        figure = EarningsFigure(evidence_id="EST", side="estimate", metric="revenue_guidance",
+                                period_quote="Q2 2026", label="total revenue", amount="$37 billion",
+                                quote=estimate.text)
+
+        class Reasoner:
+            def extract_earnings(self, *args, **kwargs):
+                return EarningsExtraction(figures=[figure])
+
+        tool = InvestigationTools(None, Reasoner())
+        request = SearchRequest(tool="check_earnings_expectation", query="Revenue check", reason="Test outlook",
+                                metric="revenue", fiscal_period="Q2 2026")
+        self.assertEqual(tool.execute(case, request, [])[1]["status"], "reported_period_mismatch")
+        request = request.model_copy(update={"metric": "revenue_guidance"})
+        _, result = tool.execute(case, request, [])
+        self.assertEqual(result["checks"][0]["status"], "estimate_inside_guidance")
+        self.assertEqual(result["checks"][0]["low_minus_estimate"], "-500000000")
+
     def test_dynamic_policy_switches_tools_after_failure_and_fixed_uses_same_budget(self):
         hypothesis = Hypothesis(id="H1", explanation="Margin surprise or industry moves.",
                                 support_test="Peers declined similarly.", weaken_test="Shares diverged from peers.")
