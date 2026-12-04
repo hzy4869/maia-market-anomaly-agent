@@ -1,16 +1,21 @@
 import re
 import unicodedata
+from time import perf_counter
 from typing import TypedDict
 
+from langgraph.config import get_stream_writer
 from langgraph.graph import END, START, StateGraph
 
+from .attribution import PairReview, decide_attribution, financial_topics, find_filing_context, pairs_for_review
 from .commentary import MarketCommentarySearch
 from .earnings import GUIDANCE_METRICS, reported_period
 from .investigation_tools import FIXED_SEQUENCE, SPECIALIZED_TOOLS, run_earnings_check
 from .models import (MAX_ACTIVE_HYPOTHESES, MAX_INITIAL_HYPOTHESES, Case, Conclusion,
                      Evidence, Hypothesis, Investigation, SearchRequest)
 from .providers import EvidenceProvider
-from .reasoning import Reasoner
+from .public_calls import missing_call_observation
+from .reasoning import ModelResponseError, Reasoner
+from .replay import visible_tool_result
 from .routing import choose_action, choose_calibrated_action
 
 
@@ -29,6 +34,7 @@ class State(TypedDict, total=False):
     trace: list[dict]
     audit: dict
     conclusion: Conclusion
+    attribution: dict
     earnings: dict
 
 
@@ -218,7 +224,7 @@ def build_graph(reasoner: Reasoner, provider: EvidenceProvider, max_rounds: int 
                 countercheck: bool = True, *, synthesize: bool = True,
                 commentary: MarketCommentarySearch | None = None, earnings_check: bool = False,
                 earnings_previews: MarketCommentarySearch | None = None, tools=None, tool_policy=None,
-                replay=None, replay_first_action=None, routing_prior=None):
+                replay=None, replay_first_action=None, routing_prior=None, tested_attribution=False):
     if not 0 <= max_rounds <= 3:
         raise ValueError("max_rounds must be between 0 and 3")
     if tool_policy in {"gap-aware", "calibrated"} and replay is None:
@@ -288,6 +294,27 @@ def build_graph(reasoner: Reasoner, provider: EvidenceProvider, max_rounds: int 
         return [SearchRequest(tool=name, query=defaults[index], reason="Fixed comparison sequence",
                               fiscal_period=reported_period(s["case"]) if index == 2 else None)]
 
+    def call_followup(s, requests, evidence, new_ids):
+        if (not tested_attribution or tool_policy or replay is not None or tools is None or not commentary
+                or not new_ids or "search_earnings_call" not in tools.catalog(s["case"])):
+            return None
+        previous = [row for row in s["search_results"] if row["tool"] == "search_earnings_call"]
+        if any(row["reason"].startswith("Verify the forward claim in ") for row in previous):
+            return None
+        period = reported_period(s["case"])
+        signal = missing_call_observation(evidence, new_ids) if period else None
+        if signal is None:
+            return None
+        article, measures = signal
+        queries = [row["query"] for row in previous if row["fiscal_period"] == period]
+        queries.extend(request.query for request in requests
+                       if request.tool == "search_earnings_call" and request.fiscal_period == period)
+        if any(financial_topics(query).intersection(measures) for query in queries):
+            return None
+        return SearchRequest(tool="search_earnings_call", fiscal_period=period,
+                             query=f"{' '.join(measures)} {article.text}"[:300],
+                             reason=f"Verify the forward claim in {article.id} against the issuer's call.")
+
     def planned_requests(s):
         if first_replay_packet is not None and not s["round"]:
             return [first_replay_packet.request.model_copy(update={
@@ -318,7 +345,10 @@ def build_graph(reasoner: Reasoner, provider: EvidenceProvider, max_rounds: int 
         if tool_policy == "quant-first" and not s["round"]:
             return [SearchRequest(tool="estimate_abnormal_return", query="Measure the abnormal event return",
                                   reason="Quant-first policy establishes the historical benchmark before follow-up.")], None
-        return s["investigation"].searches, None
+        requests = s["investigation"].searches
+        if call := call_followup(s, requests, s["evidence"], s["new_evidence_ids"]):
+            requests = [call, *requests[:2]]
+        return requests, None
 
     def revise(s, *, critique=False):
         return reasoner.revise(s["case"], s["evidence"], s["metrics"], s["round"],
@@ -327,18 +357,31 @@ def build_graph(reasoner: Reasoner, provider: EvidenceProvider, max_rounds: int 
 
     def investigate(s):
         if s["round"] and hasattr(reasoner, "revise"):
-            result = revise(s)
+            try:
+                result = revise(s)
+            except ModelResponseError as exc:
+                result = apply(s, Investigation(), "investigate")
+                return {**result, "warnings": result["warnings"] + [f"Revision retained prior hypotheses: {exc}"]}
         else:
             result = reasoner.investigate(s["case"], s["evidence"], s["metrics"], s["round"], **earnings_context(s))
         return apply(s, result, "investigate")
 
     def retrieve(s):
+        writer = get_stream_writer()
+        round_number = s["round"] + 1
         candidates = []
         tool_results = []
         commentary_attempts = []
+        matched_filing_ids = []
+        observed_ids = {item.id for item in s["evidence"]}
+        filing_budget = 2
         requests, routing_decision = planned_requests(s)
-        for request in requests:
+        requests = list(requests)
+
+        def collect_results(request):
+            nonlocal filing_budget
             tool_result = {}
+            filing = []
             if replay is not None:
                 action = replay.action(request.action_id)
                 found, attempts, tool_result = action.evidence, action.attempts, action.result
@@ -352,19 +395,55 @@ def build_graph(reasoner: Reasoner, provider: EvidenceProvider, max_rounds: int 
                 attempts = tool_result.get("lookup_attempts", [])
             elif commentary is not None:
                 found, attempts = commentary.search(s["case"], request)
+                if tested_attribution and request.time_window == "reaction" and filing_budget:
+                    filing = find_filing_context(s["case"], found, observed_ids, filing_budget)
+                    found = [*found, *filing]
+                    filing_budget -= len(filing)
             else:
                 found = []
                 attempts = [{"channel": "market_commentary", "status": "not_configured",
                              "time_window": request.time_window, "evidence_ids": []}]
             candidates.append(found)
-            tool_results.append({key: value for key, value in tool_result.items() if key != "preview_sources"})
+            observed_ids.update(item.id for item in found)
+            matched_filing_ids.append([item.id for item in filing])
+            tool_results.append(visible_tool_result(tool_result))
             commentary_attempts.extend({"query": request.query, "hypothesis_id": request.hypothesis_id, **attempt}
                                        for attempt in attempts)
+            return found, attempts, tool_result
+
+        def collect(request):
+            start = perf_counter()
+            details = {"request_id": f"R{round_number}-Q{len(candidates) + 1}", "round": round_number,
+                       "query": request.query[:500], "reason": request.reason[:400],
+                       "hypothesis_id": request.hypothesis_id, "test": request.test, "metric": request.metric,
+                       "fiscal_period": request.fiscal_period, "time_window": request.time_window}
+            event = {"node": "retrieve", "label": request.tool}
+            writer({**event, "kind": "tool_started", "details": details})
+            try:
+                found, attempts, result = collect_results(request)
+            except Exception as exc:
+                writer({**event, "kind": "tool_failed", "details": {
+                    **details, "duration": perf_counter() - start, "error_type": type(exc).__name__}})
+                raise
+            writer({**event, "kind": "tool_finished", "details": {
+                **details, "duration": perf_counter() - start, "evidence_ids": list(dict.fromkeys(e.id for e in found)),
+                "status": result.get("status") or ("found" if found else "no_evidence"),
+                "attempts": [{"channel": attempt.get("channel"), "status": attempt.get("status")}
+                             for attempt in attempts]}})
+
+        for request in requests:
+            collect(request)
+        if not tool_policy and len(requests) < 3:
+            interim, _ = accept(s["case"], [item for found in candidates for item in found], s["evidence"])
+            prior_ids = {item.id for item in s["evidence"]}
+            fresh_ids = [item.id for item in interim if item.id not in prior_ids]
+            if call := call_followup(s, requests, interim, fresh_ids):
+                requests.append(call)
+                collect(call)
         evidence, warnings = accept(s["case"], [item for found in candidates for item in found], s["evidence"])
         accepted = {item.id: item for item in evidence}
         old_ids = {item.id for item in s["evidence"]}
         new_ids = [item.id for item in evidence if item.id not in old_ids]
-        round_number = s["round"] + 1
         active = {h.id: h for h in s["investigation"].hypotheses}
         results = []
         for index, (request, found, tool_result) in enumerate(zip(requests, candidates, tool_results), start=1):
@@ -376,6 +455,8 @@ def build_graph(reasoner: Reasoner, provider: EvidenceProvider, max_rounds: int 
             results.append({"id": f"R{round_number}-Q{index}", **request.model_dump(mode="json"),
                             "condition": condition, "evidence_ids": ids, "new_evidence_ids": new,
                             "result": "pending" if awaiting_assessment else "no_new_evidence",
+                            **({"matched_filing_ids": matched_filing_ids[index - 1]} if matched_filing_ids[index - 1]
+                               else {}),
                             **({"routing_decision": routing_decision} if routing_decision is not None else {}),
                             **({"tool_result": tool_result} if tool_result else {})})
         return {"evidence": evidence, "warnings": s["warnings"] + warnings,
@@ -426,11 +507,17 @@ def build_graph(reasoner: Reasoner, provider: EvidenceProvider, max_rounds: int 
     def critique(s):
         # A distinct prompt sees hypotheses + evidence and can request disconfirming searches.
         if hasattr(reasoner, "critique"):
-            if s["round"] and hasattr(reasoner, "revise"):
-                result = revise(s, critique=True)
-            else:
-                result = reasoner.critique(s["case"], s["evidence"], s["metrics"], s["investigation"],
-                                          **earnings_context(s))
+            try:
+                if s["round"] and hasattr(reasoner, "revise"):
+                    result = revise(s, critique=True)
+                else:
+                    result = reasoner.critique(s["case"], s["evidence"], s["metrics"], s["investigation"],
+                                              **earnings_context(s))
+            except ModelResponseError as exc:
+                issue = f"Countercheck retained prior hypotheses: {exc}"
+                return {"warnings": s["warnings"] + [issue],
+                        "trace": s["trace"] + [{"node": "countercheck", "round": s["round"], "issues": [issue],
+                                                "output": s["investigation"].model_dump(mode="json")}]}
             return apply(s, result, "countercheck")
         return {"trace": s["trace"] + [{"node": "countercheck", "note": "Reasoner has no critique method"}]}
 
@@ -439,12 +526,33 @@ def build_graph(reasoner: Reasoner, provider: EvidenceProvider, max_rounds: int 
         support_by_id = {h.id: set(h.supporting_ids) - set(h.opposing_ids)
                          for h in investigation.hypotheses}
         issue = None
+        attribution = None
+        context = earnings_context(s)
+        if tool_policy:
+            context["tool_results"] = s["search_results"]
         if not s["metrics"]["price_declined"]:
             conclusion = Conclusion(status="not_applicable",
                                     summary="No price decline occurred in the observation window.")
         elif not synthesize:
             conclusion = Conclusion(status="not_applicable",
                                     summary="The single-call baseline skips comparative synthesis.")
+        elif tested_attribution and hasattr(reasoner, "assess_attribution"):
+            try:
+                assessment = reasoner.assess_attribution(s["case"], s["evidence"], s["metrics"],
+                                                         investigation, **context)
+                conclusion, attribution = decide_attribution(s["case"], s["evidence"], investigation, assessment)
+                if (pairs := pairs_for_review(attribution)) and hasattr(reasoner, "review_attribution_pairs"):
+                    try:
+                        judgments = reasoner.review_attribution_pairs(s["case"], pairs)
+                    except RuntimeError:
+                        judgments = PairReview(judgments=[])
+                        issue = "Semantic pair review unavailable; unreviewed pairs do not qualify a lead."
+                    conclusion, attribution = decide_attribution(s["case"], s["evidence"], investigation,
+                                                                 assessment, judgments)
+            except RuntimeError:
+                issue = "Attribution assessment failed; the reviewed hypotheses are retained."
+                conclusion = Conclusion(status="inconclusive", summary=issue,
+                                        key_gap="A validated comparison of the reviewed mechanisms.")
         elif not any(support_by_id.values()):
             conclusion = Conclusion(
                 status="inconclusive",
@@ -453,9 +561,6 @@ def build_graph(reasoner: Reasoner, provider: EvidenceProvider, max_rounds: int 
             )
         else:
             try:
-                context = earnings_context(s)
-                if tool_policy:
-                    context["tool_results"] = s["search_results"]
                 conclusion = reasoner.conclude(
                     s["case"], s["evidence"], s["metrics"], investigation, **context
                 ) if hasattr(reasoner, "conclude") else None
@@ -480,7 +585,7 @@ def build_graph(reasoner: Reasoner, provider: EvidenceProvider, max_rounds: int 
             audit = {**audit, "issues": audit["issues"] + [issue]}
         return {"conclusion": conclusion, "audit": audit, "trace": s["trace"] + [
             {"node": "conclude", "output": conclusion.model_dump(mode="json"), "issue": issue}
-        ]}
+        ], **({"attribution": attribution} if attribution is not None else {})}
 
     def route(s):
         return "retrieve" if s["round"] < max_rounds and planned_requests(s)[0] else "review"

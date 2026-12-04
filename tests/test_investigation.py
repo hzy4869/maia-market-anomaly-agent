@@ -4,6 +4,7 @@ from pathlib import Path
 from maia.graph import build_graph
 from maia.models import Case, Conclusion, Hypothesis, HypothesisProposal, Investigation, SearchRequest, TestAssessment
 from maia.providers import LocalEvidenceStore
+from maia.reasoning import ModelResponseError
 
 
 FIXTURE = Path(__file__).with_name("fixtures") / "earnings_case.json"
@@ -106,6 +107,25 @@ class InvestigationTests(unittest.TestCase):
         result = self.run_graph(MustNotRun(), case)
         self.assertFalse(result["metrics"]["price_declined"])
         self.assertEqual(result["conclusion"].status, "not_applicable")
+
+    def test_invalid_reviewer_output_keeps_prior_hypothesis_and_search_evidence(self):
+        class Reasoner:
+            def investigate(self, *args):
+                return Investigation(hypotheses=[Hypothesis(id="H1", explanation="Margin concerns.")], searches=[
+                    SearchRequest(query="margin guidance", reason="Check the release."),
+                ])
+
+            def revise(self, *args, **kwargs):
+                raise ModelResponseError("Unusable revision response")
+
+            def critique(self, *args, **kwargs):
+                raise ModelResponseError("Unusable critique response")
+
+        result = self.run_graph(Reasoner(), rounds=1)
+        self.assertEqual([h.id for h in result["investigation"].hypotheses], ["H1"])
+        self.assertIn("E2", {item.id for item in result["evidence"]})
+        self.assertEqual(result["search_results"][0]["result"], "unassessed")
+        self.assertTrue(any("retained prior hypotheses" in issue for issue in result["audit"]["issues"]))
 
     def test_final_conclusion_rejects_invalid_references(self):
         for hypothesis_id, evidence_ids in [

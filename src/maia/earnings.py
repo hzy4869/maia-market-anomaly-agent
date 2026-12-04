@@ -26,8 +26,8 @@ class EarningsExtraction(Record):
 
 _ORDINALS = {"first": 1, "second": 2, "third": 3, "fourth": 4}
 _QUARTER = r"(?:(?:fiscal[ -]+)?(?:q([1-4])|([1-4])q|(first|second|third|fourth)[ -]+quarter))"
-_YEAR = r"(?:fy\s*\d{2}(?!\d)|(?:fy\s*|fiscal\s+)?20\d{2})"
-_QUARTER_FIRST = re.compile(rf"\b{_QUARTER}(?: and fiscal| of fiscal| of)?[ -]*({_YEAR})\b", re.I)
+_YEAR = r"(?:fy\s*\d{2}(?!\d)|(?:fy\s*|fiscal(?:[ -]+year)?[ -]+)?20\d{2})"
+_QUARTER_FIRST = re.compile(rf"\b{_QUARTER}(?:[ -]+of|[ -]+and(?=[ -]+fiscal[ -]))?[ -]*({_YEAR})\b", re.I)
 _YEAR_FIRST = re.compile(rf"\b({_YEAR})[ -]+{_QUARTER}\b", re.I)
 _NUMBER = r"[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
 _MONEY = re.compile(
@@ -56,7 +56,8 @@ _PAST_GUIDANCE = re.compile(r"\b(?:prior|previous|earlier|old)\b", re.I)
 _RANGE_SEPARATOR = r"\s*(?:[-–—]|to)\s*"
 _MONEY_RANGE = re.compile(
     rf"(?:US\s*)?\$\s*({_NUMBER})(?:\s*(billion|million|bn|mn|b|m)\b)?"
-    rf"(?:{_RANGE_SEPARATOR}\$?\s*({_NUMBER}))?\s*(billion|million|bn|mn|b|m)?\b", re.I,
+    rf"(?:{_RANGE_SEPARATOR}\$?\s*({_NUMBER}))?\s*(billion|million|bn|mn|b|m)?\b"
+    rf"(?:\s*,?\s*(?:plus or minus|±)\s*({_NUMBER})\s*%)?", re.I,
 )
 _PERCENT = re.compile(rf"({_NUMBER})\s*%(?:{_RANGE_SEPARATOR}({_NUMBER})\s*%)?"
                       rf"(?:\s*,?\s*(?:plus or minus|±)\s*({_NUMBER})\s*(?:basis points|bps)\b)?", re.I)
@@ -81,6 +82,35 @@ def _periods(text):
             year = "20" + year
         periods.add(f"Q{q or reversed_q or _ORDINALS[ordinal.lower()]} {year}")
     return periods
+
+
+def _resolve_reported_period(period_quote, quote, source, related):
+    periods = _periods(period_quote)
+    if not periods:
+        quarter = re.fullmatch(_QUARTER, period_quote, re.I)
+        if quarter is None or not re.search(rf"\b{re.escape(period_quote)}\b", quote, re.I):
+            return None
+        q, reversed_q, ordinal = quarter.groups()
+        number = q or reversed_q or _ORDINALS[ordinal.lower()]
+        # Keep this fallback within the quoted chunk or its publisher metadata.
+        context = [marker for marker in (*quarter_markers(_text(source.title)),
+                                         *quarter_markers(_text(source.text[:600])), *source.period_context)
+                   if _periods(marker)]
+        periods = {period for marker in context for period in _periods(marker)}
+        if len(periods) != 1 or not next(iter(periods)).startswith(f"Q{number} "):
+            return None
+        return next(iter(periods)), source.id, context[0]
+
+    if len(periods) != 1:
+        return None
+    anchors = [(item.id, marker) for item in related
+               for marker in (*quarter_markers(_text(item.title)), *quarter_markers(_text(item.text)),
+                              *item.period_context)
+               if _periods(marker) == periods]
+    if not anchors:
+        return None
+    period_evidence_id, exact_anchor = next((a for a in anchors if a[1] == period_quote), anchors[0])
+    return next(iter(periods)), period_evidence_id, exact_anchor
 
 
 def quarter_markers(text):
@@ -181,15 +211,20 @@ def _guidance_bounds(amount, metric):
     match = _MONEY_RANGE.fullmatch(amount)
     if not match:
         return None
-    low, low_scale, high, high_scale = match.groups()
+    low, low_scale, high, high_scale, tolerance = match.groups()
     if not (low_scale or high_scale) or (high and low_scale and not high_scale):
         return None
     scale = _SCALE[(low_scale or high_scale).lower()]
     lower = Decimal(low.replace(",", "")) * scale
+    if tolerance:
+        spread = Decimal(tolerance.replace(",", "")) / 100
+        if high or not 0 <= spread <= 1:
+            return None
+        return lower - abs(lower) * spread, lower + abs(lower) * spread
     return lower, Decimal(high.replace(",", "")) * _SCALE[high_scale.lower()] if high else lower
 
 
-def issuer_guidance_candidates(evidence, metric, period):
+def issuer_guidance_candidates(evidence, metric, period=None):
     """Recover the explicit current issuer range if a model fails to copy it verbatim."""
     candidates = []
     amount_pattern = _PERCENT if metric == "gross_margin" else _MONEY_RANGE
@@ -228,10 +263,15 @@ def issuer_guidance_candidates(evidence, metric, period):
                 quote = text[start:amount.end()].strip()
             if len(quote) > 550 or _PAST_GUIDANCE.search(quote):
                 continue
+            offset = body.index(quote)
+            periods = {period} if period else _forward_periods(quote) or _forward_periods(body[max(0, offset - 350):offset])
+            if len(periods) != 1:
+                continue
+            period_quote = next(iter(periods))
             candidates.extend(EarningsFigure(evidence_id=item.id, side="actual", metric=metric,
-                                             period_quote=period, quote=quote, label=metric_label, amount=value)
+                                             period_quote=period_quote, quote=quote, label=metric_label, amount=value)
                               for value in values)
-            if len(candidates) >= 4:
+            if period and len(candidates) >= 4:
                 return candidates
     return candidates
 
@@ -262,6 +302,9 @@ def _verify_guidance(figure, source, body, quote, label):
     amount = _text(figure.amount)
     pattern = _PERCENT if figure.metric == "gross_margin" else _MONEY_RANGE
     matches = [match[0].strip() for match in pattern.finditer(quote)]
+    extended = body[offset:offset + len(quote) + 80]
+    if any(match.start() < len(quote) < match.end() for match in pattern.finditer(extended)):
+        return None, "incomplete_guidance_range"
     bounds = _guidance_bounds(amount, figure.metric)
     paired = _PAIRED_MARGIN.search(quote) if figure.metric == "gross_margin" and figure.side == "actual" else None
     paired_basis = None
@@ -319,17 +362,10 @@ def _verify(case, figure, sources):
         source.kind == "filing" and source.url and item.url == source.url
         and item.published_at == source.published_at and item.kind == source.kind
     )]
-    periods = _periods(period_quote)
-    if len(periods) != 1:
+    resolved = _resolve_reported_period(period_quote, quote, source, related)
+    if resolved is None:
         return None, "unverified_fiscal_quarter"
-    period = next(iter(periods))
-    anchors = [(item.id, marker) for item in related
-               for marker in (*quarter_markers(_text(item.title)), *quarter_markers(_text(item.text)),
-                              *item.period_context)
-               if _periods(marker) == {period}]
-    if not anchors:
-        return None, "unverified_fiscal_quarter"
-    period_evidence_id, exact_anchor = next((anchor for anchor in anchors if anchor[1] == period_quote), anchors[0])
+    period, period_evidence_id, exact_anchor = resolved
     if (not quote or quote not in body or not label or _periods(quote) - {period}
             or _OTHER_PERIOD.search(quote) or not re.search(rf"(?<!\w){re.escape(label)}(?!\w)", quote)):
         return None, "unverified_metric_quote"

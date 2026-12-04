@@ -94,6 +94,80 @@ class ToolTests(unittest.TestCase):
         self.assertEqual(found[1], filing)
         self.assertLess(found[0].published_at, case.cutoff_at)
 
+    def test_public_transcript_fallback_uses_publisher_time_and_validates_quarter(self):
+        publisher = "https://www.fool.com/earnings/call-transcripts/test-call/"
+        when = self.case.event_at + timedelta(minutes=5)
+        title = "Example (NVDA) Q4 2025 Earnings Call Transcript"
+        requests = []
+
+        def respond(request):
+            requests.append(request)
+            if request.method == "POST":
+                return httpx.Response(200, json={"results": [{"url": publisher}]})
+            self.assertNotIn("Authorization", request.headers)
+            html = (f'<meta property="og:title" content="{title}">'
+                    f'<meta property="article:published_time" content="{when.isoformat()}">'
+                    '<p>Gross margin summary written by an editor.</p><h2>Prepared Remarks:</h2>'
+                    '<p>Jane Doe -- Chief Financial Officer</p>'
+                    '<p>Our gross margin estimate fell because the supplier changed its production plan.</p>'
+                    '<p>John Doe -- Analyst</p><p>What is the new gross margin?</p>')
+            return httpx.Response(200, text=html)
+
+        with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+            tool = InvestigationTools(client, None, search_key="test")
+            self.assertIn("search_earnings_call", tool.catalog(self.case))
+            found, output = tool.search_earnings_call(self.case, "Q4 2025", "gross margin supplier")
+            self.assertEqual(output["status"], "matched")
+            self.assertEqual((found[0].author, found[0].kind, found[0].published_at), ("Jane Doe", "transcript", when))
+            self.assertTrue(all("editor" not in item.text for item in found))
+            self.assertEqual(found[1].author, "John Doe (analyst)")
+            tool.search_earnings_call(self.case, "Q4 2025", "gross margin")
+            self.assertEqual(len(requests), 2)
+            self.assertEqual(tool.search_earnings_call(self.case, "Q1 2025", "margin")[1]["status"],
+                             "no_verified_public_transcript")
+            when = self.case.cutoff_at + timedelta(seconds=1)
+            self.assertEqual(InvestigationTools(client, None, search_key="test")
+                             .search_earnings_call(self.case, "Q4 2025", "margin")[1]["status"],
+                             "no_verified_public_transcript")
+
+    def test_missing_forward_measure_schedules_one_call_inside_followup_budget(self):
+        filing = self.case.evidence[0].model_copy(update={
+            "text": "Q4 2025 results were announced. The outlook has adjusted EBITDA of 67 percent. "
+                    "Risks associated with regulation will affect gross margin.",
+            "kind": "filing", "published_at": self.case.event_at,
+        })
+        case = self.case.model_copy(update={"evidence": [filing]})
+        article = Evidence(id="NEWS-CALL", kind="news", title="Earnings call highlights", source="Financial press",
+                           published_at=case.event_at, text="The CFO guided gross margin down next quarter.")
+
+        class Reasoner:
+            def investigate(self, case, evidence, metrics, round_number):
+                return Investigation(searches=[
+                    SearchRequest(query="Margin reaction", reason="Compare the measures.", tool="market_commentary"),
+                    SearchRequest(query="capital expenditure", reason="Check investments.", tool="search_earnings_call",
+                                  fiscal_period="Q4 2025"),
+                ] if round_number == 0 else [])
+
+        class Commentary:
+            def search(self, case, request):
+                return [article], []
+
+        class Tools:
+            def catalog(self, case):
+                return {"search_earnings_call": "Access public remarks."}
+
+            def execute(self, case, request, evidence):
+                return [], {"status": "no_verified_public_transcript"}
+
+        result = build_graph(Reasoner(), LocalEvidenceStore(), 2, countercheck=False, commentary=Commentary(),
+                             tools=Tools(), tested_attribution=True).invoke({"case": case, "investigation": Investigation()})
+        searches = result["search_results"]
+        self.assertEqual([row["tool"] for row in searches],
+                         ["market_commentary", "search_earnings_call", "search_earnings_call"])
+        self.assertEqual(searches[-1]["fiscal_period"], "Q4 2025")
+        self.assertIn("NEWS-CALL", searches[-1]["reason"])
+        self.assertEqual(result["round"], 1)
+
     def test_capex_and_margin_guidance_range_compares_to_the_forward_period(self):
         capex = "We expect full-year 2026 capital expenditures of $35-40 billion"
         margin = "We expect non-GAAP gross margin of 70.6%, plus or minus 50 basis points"

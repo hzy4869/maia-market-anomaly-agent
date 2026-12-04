@@ -4,7 +4,7 @@ from pathlib import Path
 
 import httpx
 
-from maia.commentary import MarketCommentarySearch
+from maia.commentary import MarketCommentarySearch, _reaction_excerpt
 from maia.graph import build_graph
 from maia.models import Case, Hypothesis, Investigation, SearchRequest
 from maia.providers import LocalEvidenceStore
@@ -68,9 +68,48 @@ class MarketCommentaryTests(unittest.TestCase):
         self.assertTrue(all(item.published_at <= self.case.cutoff_at for item in self.observed))
         self.assertNotIn("?", self.observed[0].url)
         step = next(step for step in result["trace"] if step["node"] == "retrieve")
-        wire_attempt, media_attempt, portal_attempt = step["commentary_attempts"]
+        wire_attempt, media_attempt, portal_attempt, business_attempt = step["commentary_attempts"]
         self.assertIn("unverified_publication", wire_attempt["counts"])
         self.assertIn("updated_after_window", media_attempt["counts"])
         self.assertIn("duplicate", media_attempt["counts"])
         self.assertEqual(portal_attempt["status"], "error")
+        self.assertEqual(business_attempt["status"], "error")
         self.assertIn("## Market commentary coverage", render_report(result))
+
+    def test_reaction_excerpt_reaches_specific_observations_in_later_sentences(self):
+        opening = "Analysts reviewed the earnings report while traders waited for the morning bell."
+        result = "The analyst cut her target, citing a decline in gross margins of 100 basis points."
+        excerpt = _reaction_excerpt([opening + " " + "Quiet trading continued. " * 10 + result],
+                                    {"earnings", "analyst", "gross", "margin"})
+        self.assertEqual(excerpt, result)
+
+    def test_shared_article_does_not_pick_a_different_tickers_stock_move(self):
+        unrelated = "Omniview (OMNI) shares fell as analysts cut estimates over its outlook and gross margins."
+        relevant = "The Brazilian tax expense surprised investors despite record sales at the streaming company."
+        excerpt = _reaction_excerpt([unrelated, relevant], {"estimate", "outlook", "tax", "gross", "margin"}, "TEST")
+        self.assertEqual(excerpt, relevant)
+
+    def test_refocuses_a_previously_seen_publisher_page_without_recrawling_it(self):
+        site = "https://www.investopedia.com/verified-story"
+        start, end = self.case.event_at, self.case.cutoff_at
+        body = ('<meta property="article:published_time" content="' + start.isoformat() + '">'
+                '<p>Investors were disappointed that the next CEO was an insider from the company.</p>'
+                '<p>Analysts cut their gross margin estimates as the outlook was unexpectedly weak this quarter.</p>')
+        requests = []
+
+        def respond(request):
+            requests.append(request.url)
+            return httpx.Response(200, text=body)
+
+        with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+            source = MarketCommentarySearch(client, "test")
+            def article(query):
+                return source._article({"url": site}, ("investopedia.com",), "financial_media", query,
+                                       start, end, False, ticker="TEST")
+            initial, first = article(["ceo"])
+            followup, second = article(["gross", "margin"])
+            _, duplicate = article(["gross", "margin"])
+        self.assertEqual((first, second, duplicate), ("accepted", "accepted", "duplicate"))
+        self.assertNotEqual(initial.id, followup.id)
+        self.assertEqual(initial.url, followup.url)
+        self.assertEqual(len(requests), 1)

@@ -10,6 +10,11 @@ from pydantic import Field, model_validator
 from .models import Case, Evidence, Record, SearchRequest
 
 
+def visible_tool_result(result):
+    """Keep raw, potentially unverified preview excerpts out of the investigation state."""
+    return {key: value for key, value in result.items() if key != "preview_sources"}
+
+
 class ReplayAction(Record):
     id: str = Field(pattern=r"^[a-z][a-z0-9_-]{0,39}$")
     request: SearchRequest

@@ -9,7 +9,7 @@ from statistics import mean
 from pydantic import Field
 
 from .models import Case, Evidence, Record
-from .replay import ReplayTape
+from .replay import ReplayTape, visible_tool_result
 from .routing import choose_action, choose_calibrated_action
 from .routing_calibration import RoutingPrior
 
@@ -59,7 +59,7 @@ def score_run(tape, targets, state):
             raise ValueError("Run contains an unknown or repeated action")
         if ([e.id for e in action.evidence] != row["evidence_ids"]
                 or any(ledger.get(e.id) != e for e in action.evidence)
-                or row.get("tool_result", {}) != action.result):
+                or row.get("tool_result", {}) != visible_tool_result(action.result)):
             raise ValueError(f"Frozen response mismatch for {action.id}")
         if config["tool_policy"] in {"gap-aware", "calibrated"} and (opening is None or index > 1):
             routing = row.get("routing_decision", {})

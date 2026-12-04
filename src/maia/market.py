@@ -136,19 +136,27 @@ def filing_evidence(html, ticker, url, accepted, id_prefix):
     return evidence
 
 
-def daily_closes(client, ticker, start, end):
+def daily_chart(client, ticker, start, end, *, corporate_actions=False):
     url = f"https://query1.finance.yahoo.com/v8/finance/chart/{ticker}"
-    response = client.get(url, params={
+    params = {
         "period1": int(datetime.combine(start, time.min, timezone.utc).timestamp()),
         "period2": int(datetime.combine(end + timedelta(days=1), time.min, timezone.utc).timestamp()),
         "interval": "1d",
-    }, headers={"User-Agent": "Mozilla/5.0"}).raise_for_status()
+    }
+    if corporate_actions:
+        params["events"] = "div,splits"
+    response = client.get(url, params=params, headers={"User-Agent": "Mozilla/5.0"}).raise_for_status()
     results = response.json()["chart"]["result"]
     if not results:
         raise ValueError(f"No daily market data for {ticker}")
     data = results[0]
     if data["meta"]["currency"] != "USD" or data["meta"]["exchangeTimezoneName"] != "America/New_York":
         raise ValueError(f"{ticker} is outside the supported US market")
+    return data
+
+
+def daily_closes(client, ticker, start, end):
+    data = daily_chart(client, ticker, start, end)
     return {datetime.fromtimestamp(timestamp, timezone.utc).date(): close
             for timestamp, close in zip(data["timestamp"], data["indicators"]["quote"][0]["close"])
             if close is not None}

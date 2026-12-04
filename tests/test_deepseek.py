@@ -64,8 +64,13 @@ class DeepSeekIntegrationTests(unittest.TestCase):
                        "Whether investors sold because of those costs remains uncertain.",
             "key_gap": "Dated market expectations for the margin forecast.",
         }
+        attribution = {"candidates": [{
+            "hypothesis_id": "H2", "mechanism": "Input cost pressure",
+            "issuer_facts": [{"evidence_id": "E2", "quote": "citing input costs"}],
+            "interpretation": conclusion["summary"], "key_gap": conclusion["key_gap"],
+        }]}
         replies = iter(["  ", json.dumps(investigation), json.dumps(investigation),
-                        json.dumps(revised), json.dumps(final), json.dumps(conclusion)])
+                        json.dumps(revised), json.dumps(final), json.dumps(attribution)])
 
         def respond(request):
             self.assertEqual(str(request.url), "https://api.deepseek.com/chat/completions")
@@ -103,6 +108,7 @@ class DeepSeekIntegrationTests(unittest.TestCase):
             self.assertLess(report.index("## Conclusion"), report.index("## Candidate explanations"))
             self.assertIn("Best-supported hypothesis: H2", report)
             self.assertIn("Causal assessment: Inconclusive.", report)
+            self.assertIn("## Attribution checks", report)
             self.assertIn(conclusion["key_gap"], report)
             for label in ("VALIDATE", "PLAN", "COUNTERCHECK", "SEARCH", "REASSESS", "REVIEW", "CONCLUDE"):
                 self.assertIn(f"[{label}]", report)
@@ -127,6 +133,7 @@ class DeepSeekIntegrationTests(unittest.TestCase):
         self.assertEqual(state["search_results"][0]["assessment_ids"], ["E2"])
         self.assertEqual(state["audit"]["unexecuted_searches"], [SearchRequest(**followup).model_dump(mode="json")])
         self.assertEqual(state["conclusion"], conclusion)
+        self.assertEqual(state["attribution"]["candidates"][0]["issuer_facts"], attribution["candidates"][0]["issuer_facts"])
         self.assertAlmostEqual(state["metrics"]["excess_return"], -0.03)
         self.assertIn("Excluded future evidence: E5", state["audit"]["issues"])
         self.assertEqual([step["node"] for step in state["trace"][-2:]], ["review", "conclude"])

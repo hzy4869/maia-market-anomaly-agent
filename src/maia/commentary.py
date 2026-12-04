@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from .attribution import explicitly_other_ticker, financial_topics, has_reaction_language
 from .earnings import fiscal_markers
 from .models import Case, Evidence, SearchRequest
 
@@ -18,6 +19,7 @@ CHANNELS = {
     "wire_services": ("reuters.com", "apnews.com"),
     "financial_media": ("cnbc.com", "investopedia.com"),
     "market_news_portals": ("investing.com", "finance.yahoo.com"),
+    "business_press": ("fortune.com", "marketwatch.com"),
 }
 SEARCH_URL = "https://api.deepseek.com/v1/tools/search"
 SEARCH_RESULTS = 5
@@ -44,6 +46,40 @@ def _timestamp(value):
 
 def _words(value):
     return re.findall(r"[^\W_]+", value.casefold())
+
+
+_GENERAL_NEWS_TERMS = {"analyst", "commentary", "earnings", "reaction", "report", "result", "stock", "share"}
+_REACTION_COMPARATOR = re.compile(r"\b(?:consensus|analysts?'? (?:estimate\w*|expectation\w*)|"
+                                  r"below|above|compared|versus)\b", re.I)
+
+
+def _reaction_excerpt(paragraphs, terms, ticker=None):
+    def tokens(words):
+        return {word.removesuffix("s") for word in words}
+
+    wanted = tokens(word for word in terms if len(word) >= 3 and not word.isdecimal())
+    specific = wanted - _GENERAL_NEWS_TERMS
+    requested_topics = financial_topics(" ".join(terms))
+    best, best_score = "", None
+    for paragraph in paragraphs:
+        for sentence in re.split(r"(?<=[.!?])\s+", paragraph):
+            if (ticker and explicitly_other_ticker(sentence, ticker)) or " originally appeared on " in sentence.lower():
+                continue
+            words = sentence.split()
+            for start in range(max(1, len(words) - 24)):
+                excerpt = " ".join(words[start:start + 25])
+                matched = wanted & tokens(_words(excerpt))
+                if not matched:
+                    continue
+                has_cue = has_reaction_language(excerpt)
+                has_quantity = bool(re.search(r"\$\s*\d|\d\s*%|\d\s+basis points", excerpt, re.I))
+                topics = financial_topics(excerpt)
+                score = (bool(topics) and has_cue, bool(topics & requested_topics), has_cue,
+                         has_quantity and bool(_REACTION_COMPARATOR.search(excerpt)),
+                         len(matched & specific), len(matched), start == 0)
+                if best_score is None or score > best_score:
+                    best, best_score = excerpt, score
+    return best
 
 
 def _site_url(url, domains):
@@ -146,7 +182,8 @@ class MarketCommentarySearch:
     def __init__(self, client: httpx.Client, api_key: str):
         self.client = client
         self.headers = {"Authorization": f"Bearer {api_key}"}
-        self._seen_urls = set()
+        self._seen = {}
+        self._articles = {}
         self._stories = []
 
     def search(self, case: Case, request: SearchRequest):
@@ -189,7 +226,7 @@ class MarketCommentarySearch:
             if error is None:
                 for hit in hits[:SEARCH_RESULTS]:
                     item, status = self._article(hit, domains, channel, query_words, start, end,
-                                                 before_event, earnings=earnings)
+                                                 before_event, ticker=case.ticker, earnings=earnings)
                     counts[status] += 1
                     if item:
                         evidence.append(item)
@@ -201,20 +238,24 @@ class MarketCommentarySearch:
                           "evidence_ids": ids, "counts": dict(counts), "error": error})
         return evidence, audit
 
-    def _article(self, hit, domains, channel, query_words, start, end, before_event, *, earnings=False):
+    def _article(self, hit, domains, channel, query_words, start, end, before_event, *, ticker=None, earnings=False):
         site = _site_url(hit.get("url"), domains) if isinstance(hit, dict) else None
         if site is None:
             return None, "unlisted_source"
         url, domain = site
-        if url in self._seen_urls:
+        seen = self._seen.get(url, [])
+        if seen and (before_event or earnings or len(seen) >= 2):
             return None, "duplicate"
-        try:
-            page = self.client.get(url, headers={"User-Agent": "MAIA/0.1 (academic research)"},
-                                   follow_redirects=False).raise_for_status()
-        except httpx.HTTPError:
-            return None, "publisher_unavailable"
-        article = Article()
-        article.feed(page.text[:2_000_000])
+        article = self._articles.get(url)
+        if article is None:
+            try:
+                page = self.client.get(url, headers={"User-Agent": "MAIA/0.1 (academic research)"},
+                                       follow_redirects=False).raise_for_status()
+            except httpx.HTTPError:
+                return None, "publisher_unavailable"
+            article = Article()
+            article.feed(page.text[:2_000_000])
+            self._articles[url] = article
         times = {ts for ts in article.published if ts is not None}
         if len(times) != 1:
             return None, "unverified_publication"
@@ -227,13 +268,13 @@ class MarketCommentarySearch:
         paragraphs = article.paragraphs
         if article.description:
             paragraphs = [article.description, *paragraphs]
-        if not paragraphs:
+        if not paragraphs and (earnings or before_event or not article.title):
             return None, "no_publisher_excerpt"
         title = str(article.title or hit.get("title") or domain).strip()[:300]
         title_key = " ".join(_words(title))
         body = _words(" ".join(paragraphs))[:400]
         shingles = set(zip(body, body[1:], body[2:], body[3:], body[4:]))
-        if any((title_key and title_key == previous_title) or (shingles and shingles == previous) or
+        if not seen and any((title_key and title_key == previous_title) or (shingles and shingles == previous) or
                len(shingles & previous) >= max(12, 0.75 * min(len(shingles), len(previous)))
                for previous_title, previous in self._stories):
             return None, "duplicate"
@@ -260,20 +301,27 @@ class MarketCommentarySearch:
                 )
 
             excerpt = max(excerpts, key=score)
+        elif not before_event:
+            excerpt = _reaction_excerpt([article.title, *paragraphs] if article.title else paragraphs,
+                                        query_words, ticker)
         else:
             excerpt = max((" ".join(p.split()[:25]) for p in paragraphs),
                           key=lambda p: len(terms.intersection(_words(p))))
-        if not excerpt or not terms.intersection(_words(excerpt)):
+        if not excerpt or (earnings or before_event) and not terms.intersection(_words(excerpt)):
             return None, "no_relevant_excerpt"
-        self._seen_urls.add(url)
-        self._stories.append((title_key, shingles))
+        new_topics = financial_topics(excerpt)
+        if seen and (excerpt in seen or not new_topics - set().union(*(financial_topics(text) for text in seen))):
+            return None, "duplicate"
+        self._seen.setdefault(url, []).append(excerpt)
+        if not seen:
+            self._stories.append((title_key, shingles))
         source = domain
         credit = (article.author or "") + " " + " ".join(article.paragraphs[:2])
         if domain == "reuters.com" or "reuters" in (article.author or "").casefold() or "(reuters)" in credit.casefold()[:200]:
             source = "Reuters"
         elif domain == "apnews.com" or "associated press" in (article.author or "").casefold() or "(ap)" in credit.casefold()[:200]:
             source = "Associated Press"
-        identity = f"{url}\n{excerpt}" if earnings else url
+        identity = f"{url}\n{excerpt}" if earnings or seen else url
         id_ = ("PREVIEW-" if earnings else "NEWS-") + hashlib.sha256(identity.encode()).hexdigest()[:12]
         period_context = list(dict.fromkeys(
             marker for text in [title, *paragraphs, urlsplit(url).path] for marker in fiscal_markers(text)

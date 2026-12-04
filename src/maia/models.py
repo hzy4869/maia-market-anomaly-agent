@@ -122,6 +122,11 @@ class PlannedSearch(SearchRequest):
     test: Literal["support", "weaken"]
 
 
+class RecoveryChoice(Record):
+    action: Literal["repair_issuer", "check_archived_estimate", "stop"]
+    reason: str = Field(min_length=1, max_length=500)
+
+
 class TestAssessment(Record):
     search_id: str
     result: Literal["supports", "weakens", "inconclusive"]
@@ -163,6 +168,20 @@ class Conclusion(Record):
         if self.status != "not_applicable" and not (self.key_gap and self.key_gap.strip()):
             raise ValueError("Conclusion requires the most important remaining evidence gap")
         return self
+
+
+class DirectionalThesis(Record):
+    side: Literal["long", "short", "flat"]
+    reason: str = Field(min_length=1, max_length=800)
+    invalidation: str = Field(min_length=1, max_length=500)
+
+
+class DirectionDecision(DirectionalThesis):
+    pair_ids: list[str] = Field(default_factory=list, max_length=8)
+
+
+class FilingDirectionDecision(DirectionalThesis):
+    evidence_ids: list[str] = Field(default_factory=list, max_length=8)
 
 
 class PositiveDisclosure(Record):

@@ -1,9 +1,12 @@
 import unittest
+from datetime import timedelta
 from pathlib import Path
 
 from maia.models import Case, SearchRequest
 from maia.replay import ReplayAction, ReplayTape
+from maia.replay_eval import EvidenceTarget
 from maia.routing import choose_action, choose_calibrated_action
+from maia.routing_audit import compare_schedulers
 from maia.routing_calibration import RoutingPrior, case_key, fit_prior, score_prior
 
 
@@ -72,6 +75,11 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual(scores["earnings"], 0.375)
         self.assertEqual(scores["reaction"], 0.875)
         self.assertEqual(decision["credited_before"], {"abnormal_move": 3})
+        selected, partial = choose_calibrated_action(
+            self.menu, [event], 1, prior, credit_partial_earnings=True,
+        )
+        self.assertEqual(selected, "earnings")
+        self.assertEqual(partial["candidates"][0]["expected_gain"], 1.0)
 
     def test_lookahead_values_a_contingent_second_action(self):
         menu = [option("event", "estimate_abnormal_return"),
@@ -116,3 +124,28 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual(diagnostic["brier"], 0.0625)
         with self.assertRaisesRegex(ValueError, "different event"):
             score_prior(prior, [tape])
+
+    def test_forward_audit_rejects_lookahead_and_scores_observed_packets(self):
+        case = Case.model_validate_json(
+            (Path(__file__).with_name("fixtures") / "earnings_case.json").read_text(encoding="utf-8")
+        )
+        evidence = case.evidence[0]
+        tape = ReplayTape(case=case, actions=[ReplayAction(
+            id="reaction", request=option("reaction", "market_commentary")[1], evidence=[evidence],
+        )])
+        targets = [EvidenceTarget(question="Observed article", evidence_ids={evidence.id})]
+        same_day = tape.model_copy(update={"case": case.model_copy(update={"ticker": "OTHER"})})
+        with self.assertRaisesRegex(ValueError, "cutoff must precede"):
+            compare_schedulers([tape], {"heldout": (same_day, targets)}, [1])
+        shift = timedelta(days=30)
+        later = case.model_copy(update={
+            "event_at": case.event_at + shift, "cutoff_at": case.cutoff_at + shift,
+            "prices": case.prices.model_copy(update={
+                "start_at": case.prices.start_at + shift, "end_at": case.prices.end_at + shift,
+            }),
+        })
+        heldout = ReplayTape(case=later, actions=tape.actions)
+        result = compare_schedulers([tape], {"heldout": (heldout, targets)}, [1])
+        self.assertEqual(result["training_cutoff"], case.cutoff_at.isoformat())
+        self.assertEqual(result["summary"][1]["calibrated"]["acquired"], 1)
+        self.assertTrue(all(row["actions"] == ["reaction"] for row in result["runs"]))

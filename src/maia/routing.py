@@ -83,9 +83,11 @@ def choose_action(menu, seen, remaining, nomination=None):
                       "model_nomination": nomination, "candidates": rows}
 
 
-def choose_calibrated_action(menu, seen, remaining, prior, nomination=None):
+def choose_calibrated_action(menu, seen, remaining, prior, nomination=None, *, credit_partial_earnings=False):
     """Optimize the expected coverage of a policy that can react after each response."""
     def credited(levels):
+        if credit_partial_earnings:
+            return levels
         return {key: value for key, value in levels.items()
                 if key not in {"reported_surprise", "guidance_surprise"} or value == 3}
 

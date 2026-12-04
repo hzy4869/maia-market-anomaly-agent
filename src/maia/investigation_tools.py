@@ -15,6 +15,7 @@ from .earnings import (GUIDANCE_METRICS, EarningsExtraction, compare_earnings,
 from .event_study import SOURCE, collect_event_history, evaluate_event
 from .market import PEER_GROUPS, daily_closes
 from .models import Evidence
+from .public_calls import fetch_public_call
 
 
 EASTERN = ZoneInfo("America/New_York")
@@ -74,6 +75,7 @@ class InvestigationTools:
         self.search_key = search_key
         self.fmp_key = fmp_key
         self.transcripts = {}
+        self.public_calls = {}
 
     def catalog(self, case):
         tools = {"check_earnings_expectation": "Check a dated estimate against the SEC release. "
@@ -88,7 +90,7 @@ class InvestigationTools:
         if case.ticker in PEER_GROUPS:
             sector, peers = PEER_GROUPS[case.ticker]
             tools["compare_peer_returns"] = f"Compare same-window closes against {sector} and {', '.join(peers)}."
-        if self.fmp_key or any(e.kind == "transcript" for e in case.evidence):
+        if self.fmp_key or self.search_key or any(e.kind == "transcript" for e in case.evidence):
             tools["search_earnings_call"] = ("Find verbatim remarks. Set fiscal_period to the reported Qn YYYY "
                                              "and query to the subject of the remarks, e.g. gross margin.")
         return tools
@@ -202,23 +204,32 @@ class InvestigationTools:
         if isinstance(source, str):
             return [], {"status": source, "fiscal_period": fiscal_period}
         source, anchor = source
-        terms = {w for w in re.findall(r"\w+", query.casefold()) if len(w) > 2}
+        terms = {w for w in re.findall(r"\w+", query.casefold()) if len(w) > 2 or w == "ai"}
         blocks = [" ".join(line.split()) for line in source.text.splitlines() if line.strip()]
         if len(blocks) == 1:
             blocks = re.split(r"(?<=[.!?])\s+", blocks[0])
         passages = []
         speaker = source.author
         for line in blocks:
-            byline = re.match(r"^([A-Za-z][A-Za-z .,'’\-]{0,65}):($|\s)", line)
+            byline = re.match(r"^([A-Za-z][A-Za-z .,'’\-]{0,65})(?::(?:$|\s)| -- )", line)
             if byline:
                 speaker = byline[1]
+                if " -- " in line and len(line.split()) <= 12:
+                    if "analyst" in line[byline.end():].casefold():
+                        speaker += " (analyst)"
+                    continue
             score = len(terms & set(re.findall(r"\w+", line.casefold())))
             if score:
                 passages.append((score, speaker, line))
         ranked = sorted(passages, key=lambda row: -row[0])
         found = []
         for _, speaker, line in ranked:
-            quote = " ".join(line.split()[:70])
+            words = line.split()
+            excerpt_size = 25 if source.id.startswith("PUBLIC-") else 70
+            excerpts = (" ".join(words[start:start + excerpt_size])
+                        for start in range(max(1, len(words) - excerpt_size + 1)))
+            quote = max(excerpts, key=lambda text: (len(terms & set(re.findall(r"\w+", text.casefold()))),
+                                                    text.endswith((".", "?", "!"))))
             fingerprint = hashlib.sha256(f"{source.id}:{quote}".encode()).hexdigest()[:16]
             item = source.model_copy(update={"id": f"CALL-{fingerprint}", "text": quote, "author": speaker})
             if item not in found:
@@ -228,6 +239,7 @@ class InvestigationTools:
         return found + ([anchor] if found and anchor is not None else []), {
             "status": "matched" if found else "no_relevant_excerpt", "fiscal_period": fiscal_period,
             "matches": len(found), "availability": source.published_at.isoformat(),
+            "source": source.source,
             "public_call_anchor": anchor.id if anchor is not None else None,
         }
 
@@ -256,6 +268,16 @@ class InvestigationTools:
                     and case.event_at <= item.published_at <= case.cutoff_at
                     and (item.updated_at is None or item.updated_at <= case.cutoff_at)):
                 return item, None
+        result = self._fmp_transcript(case, period, year, quarter)
+        if not isinstance(result, str) or not self.search_key:
+            return result
+        key = case.case_id, case.event_at, case.cutoff_at, period
+        if key not in self.public_calls:
+            self.public_calls[key] = fetch_public_call(self.client, self.search_key, case, period)
+        public = self.public_calls[key]
+        return public if isinstance(public, str) else (public, None)
+
+    def _fmp_transcript(self, case, period, year, quarter):
         if not self.fmp_key:
             return "not_configured"
         key = case.ticker, year, quarter

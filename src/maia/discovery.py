@@ -121,7 +121,7 @@ class SecDisclosures:
     def company(self, value):
         return resolve_company(self.get(SEC_COMPANIES).json().values(), value)
 
-    def disclosures(self, company, start, end):
+    def disclosures(self, company, start, end, *, earnings_only=False):
         data = self.get(f"https://data.sec.gov/submissions/CIK{company.cik:010d}.json").json()["filings"]
         groups = [data["recent"]]
         earliest_filing = (start - timedelta(days=3)).isoformat()
@@ -137,6 +137,10 @@ class SecDisclosures:
         for rows in groups:
             for index, form in enumerate(rows["form"]):
                 if form not in {"8-K", "6-K"}:
+                    continue
+                if earnings_only and (form != "8-K" or "2.02" not in {
+                    item.strip() for item in rows["items"][index].split(",")
+                }):
                     continue
                 if not earliest_filing <= rows["filingDate"][index] <= latest_filing:
                     continue
@@ -171,7 +175,7 @@ def _market_sessions(start, end):
             for session in exchange.sessions_in_range(start, end)]
 
 
-def discover_case(client, company_input, target, assess, now=None):
+def discover_case(client, company_input, target, assess, now=None, *, on_progress=None):
     now = datetime.now(timezone.utc) if now is None else now
     latest = now.astimezone(EASTERN).date()
     if target > latest:
@@ -180,7 +184,11 @@ def discover_case(client, company_input, target, assess, now=None):
     end = min(target + timedelta(days=SEARCH_DAYS), latest)
     sec = SecDisclosures(client)
     company = sec.company(company_input)
+    if on_progress is not None:
+        on_progress("sec_company", ticker=company.ticker)
     filings = sec.disclosures(company, start, end)
+    if on_progress is not None:
+        on_progress("sec_filings", filing_count=len(filings))
     filings.sort(key=lambda item: (
         abs((item.accepted.astimezone(EASTERN).date() - target).days), item.accepted, item.accession,
     ))
@@ -198,6 +206,8 @@ def discover_case(client, company_input, target, assess, now=None):
     benchmark = "QQQ" if company.ticker == "SPY" else "SPY"
     stock_prices = daily_closes(client, company.ticker.replace(".", "-"), first_session, last_session)
     benchmark_prices = daily_closes(client, benchmark, first_session, last_session)
+    if on_progress is not None:
+        on_progress("market_prices", stock_sessions=len(stock_prices), benchmark_sessions=len(benchmark_prices))
 
     for filing in filings:
         event_date = filing.accepted.astimezone(EASTERN).date()
@@ -226,6 +236,9 @@ def discover_case(client, company_input, target, assess, now=None):
         if not evidence:
             row["status"] = "unreadable_filing"
             continue
+        if on_progress is not None:
+            on_progress("assess_disclosure", candidate_number=len(audit["candidates"]), event_date=event_date.isoformat(),
+                        stock_return=row["stock_return"])
         assessment = assess(company.ticker, evidence)
         if assessment.claim is None:
             row["status"] = "no_positive_disclosure"

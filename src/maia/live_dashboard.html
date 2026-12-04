@@ -1,0 +1,441 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MAIA · 实时调试</title>
+<style>
+  :root{color-scheme:dark;--bg:#0d1118;--panel:#151b25;--line:#293446;--text:#edf1f9;--muted:#a0abc0;--cyan:#7be6d7;--green:#9ce4b3;--red:#ff9c9c;--amber:#f3c68a;--mono:Consolas,"Cascadia Mono",monospace}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 system-ui,"Microsoft YaHei",sans-serif}
+  button{font:inherit;color:inherit;cursor:pointer}
+  button:focus-visible{outline:2px solid var(--cyan);outline-offset:3px}
+  .shell{max-width:1450px;margin:auto;padding:25px clamp(14px,3vw,45px) 36px}
+  .top{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:24px}
+  .brand{display:flex;align-items:center;gap:12px}
+  .actions{display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:9px}
+  .logo{display:grid;place-items:center;width:42px;height:42px;border-radius:12px;background:#16332f;border:1px solid #306359;color:var(--cyan);font:bold 20px var(--mono)}
+  h1,h2,p{margin:0} h1{font-size:20px;letter-spacing:.02em} .muted,.tiny{color:var(--muted)} .tiny{font-size:12px}
+  .status{display:inline-flex;align-items:center;gap:7px;padding:5px 12px;border:1px solid var(--line);border-radius:999px;white-space:nowrap}
+  .dot{width:8px;height:8px;border-radius:50%;background:#78869d;flex:none}
+  [data-status=running] .dot,.chip[data-tone=running] .dot{background:var(--cyan);box-shadow:0 0 10px #69e5cf80}
+  [data-status=succeeded] .dot,.chip[data-tone=done] .dot{background:var(--green)}
+  [data-status=failed] .dot,.chip[data-tone=failed] .dot{background:var(--red)}
+  .summary{display:grid;grid-template-columns:1.6fr 1fr 1fr 1fr;border:1px solid var(--line);border-radius:13px;background:var(--panel);margin-bottom:16px}
+  .stat{padding:14px 17px;min-width:0} .stat+.stat{border-left:1px solid var(--line)}
+  .stat strong{display:block;font-size:20px;margin-top:3px;overflow-wrap:anywhere} #elapsed,#roundValue,#toolCount{font:20px/1.5 var(--mono)}
+  .layout{display:grid;grid-template-columns:minmax(440px,1.4fr) minmax(320px,1fr);gap:16px;align-items:start}
+  .column{display:grid;gap:16px;min-width:0} .panel{background:var(--panel);border:1px solid var(--line);border-radius:13px;min-width:0;overflow:hidden}
+  .head{padding:15px 17px;display:flex;align-items:center;justify-content:space-between;gap:12px;border-bottom:1px solid var(--line)}
+  h2{font-size:15px;font-weight:650} .caption{font-size:12px;color:var(--muted)}
+  .legend{display:flex;flex-wrap:wrap;gap:12px;padding:11px 17px;color:var(--muted);font-size:12px;border-top:1px solid var(--line)}
+  .legend span{display:inline-flex;align-items:center;gap:6px}
+  .mark{width:17px;border-top:2px solid #64738a}.mark.conditional{border-top-style:dashed}.mark.outside{height:8px;border:1px dashed #64738a;border-radius:3px}
+  .graph-scroll{overflow:auto} .graph{position:relative;height:368px;min-width:425px;background:radial-gradient(circle,#35435b 1px,transparent 1px) 0 0/18px 18px,#111721}
+  #edges{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+  .node{position:absolute;transform:translate(-50%,-50%);width:27%;max-width:180px;min-height:56px;padding:7px 10px;text-align:left;border:1px solid #39465a;border-radius:8px;background:#1a2330;line-height:1.25;overflow-wrap:anywhere}
+  .node.external{border-style:dashed} .node[data-tone=running]{border-color:var(--cyan);background:#173631;box-shadow:0 0 0 2px #78e7d72e}
+  .node[data-tone=done]{border-color:#507762} .node[data-tone=failed]{border-color:var(--red);background:#381f28}
+  .node-name{display:block;font-weight:640;font-size:13px} .node-id{display:block;font:11px var(--mono);color:var(--muted);margin-top:5px}
+  .visit{position:absolute;top:6px;right:7px;font:11px var(--mono);color:var(--muted)}
+  .control{border:1px solid #43526c;background:#1c2635;padding:5px 10px;border-radius:7px;font-size:12px;white-space:nowrap}
+  .control:hover{border-color:var(--cyan)} .control[aria-pressed=true]{color:var(--amber);border-color:#705437}
+  .control:disabled{opacity:.55;cursor:default;border-color:var(--line)}
+  .timeline{height:300px;overflow:auto;padding:8px}
+  .event{display:grid;grid-template-columns:10px 1fr auto;align-items:center;gap:9px;background:none;border:1px solid transparent;width:100%;padding:8px;border-radius:7px;text-align:left}
+  .event:hover{background:#212b3a} .event.selected{background:#1f323a;border-color:#426b71}
+  .event .name{display:block;font-size:13px;overflow-wrap:anywhere} .event .sub,.mono{font:11px var(--mono);color:var(--muted)}
+  .event .time{white-space:nowrap}.event .dot{width:7px;height:7px}.event[data-tone=running] .dot{background:var(--cyan)}.event[data-tone=done] .dot{background:var(--green)}.event[data-tone=failed] .dot{background:var(--red)}
+  .empty{padding:16px;color:var(--muted)}
+  .detail{padding:14px 17px} .detail p+p{margin-top:5px} .detail .title{font-weight:640;overflow-wrap:anywhere}
+  pre{font:12px/1.55 var(--mono);background:#10151e;border:1px solid var(--line);border-radius:7px;padding:11px;margin:10px 0 0;max-height:300px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere}
+  .tools{max-height:275px;overflow:auto} .tool-row{display:grid;grid-template-columns:60px 1fr auto;gap:10px;align-items:start;padding:10px 17px;border-bottom:1px solid var(--line)}
+  .tool-row:last-child{border-bottom:0}.tool-name{display:block;font:12px/1.5 var(--mono);overflow-wrap:anywhere}.tool-query{color:var(--muted);font-size:12px;overflow-wrap:anywhere}
+  .tool-link{display:block;text-align:left;border:0;background:none;padding:0;width:100%;color:var(--text)}.tool-link:hover .tool-name{color:var(--cyan)}
+  .chip{display:flex;align-items:center;gap:6px;font-size:12px;white-space:nowrap;color:var(--muted)}
+  #network{font-size:12px;color:var(--amber);margin-top:10px}
+  @media(max-width:830px){.layout{grid-template-columns:1fr}.shell{padding-top:16px}.top{margin-bottom:16px}}
+  @media(max-width:530px){.summary{grid-template-columns:1fr 1fr}.stat:nth-child(3){border-left:0}.stat:nth-child(n+3){border-top:1px solid var(--line)}.stat strong,#elapsed,#roundValue,#toolCount{font-size:16px}}
+</style>
+<main class="shell">
+  <header class="top">
+    <div class="brand"><span class="logo" aria-hidden="true">M</span><div><h1>MAIA 实时调试</h1><p class="tiny" id="runLabel">等待运行信息</p></div></div>
+    <div class="actions">
+      <div class="status" id="runStatus" data-status="waiting" role="status"><span class="dot"></span><span id="statusText">正在连接</span></div>
+      <button type="button" class="control" id="closeViewer" disabled>关闭查看器</button>
+    </div>
+  </header>
+  <section class="summary" aria-label="运行概览">
+    <div class="stat"><span class="tiny">当前节点</span><strong id="currentNode">—</strong></div>
+    <div class="stat"><span class="tiny">运行用时</span><strong id="elapsed">—</strong></div>
+    <div class="stat"><span class="tiny">补查轮次</span><strong id="roundValue">0</strong></div>
+    <div class="stat"><span class="tiny">工具调用</span><strong id="toolCount">0</strong></div>
+  </section>
+  <div class="layout">
+    <div class="column">
+      <section class="panel" aria-label="流程拓扑">
+        <header class="head"><h2>流程拓扑</h2><span class="caption">点击节点查看最近一次事件</span></header>
+        <div class="graph-scroll"><div class="graph" id="graph"><canvas id="edges" aria-hidden="true"></canvas></div></div>
+        <div class="legend"><span><i class="mark"></i>流程</span><span><i class="mark conditional"></i>条件路径</span><span><i class="mark outside"></i>图外步骤</span><span><i class="dot" style="background:var(--cyan)"></i>执行中</span></div>
+      </section>
+      <section class="panel">
+        <header class="head"><h2>工具调用</h2><span class="caption" id="toolSubtitle">等待派发</span></header>
+        <div class="tools" id="tools"><p class="empty">暂无工具调用。</p></div>
+      </section>
+    </div>
+    <div class="column">
+      <section class="panel">
+        <header class="head"><div><h2>事件时间线</h2><span class="caption" id="eventCount">0 个事件</span></div><button type="button" class="control" id="follow" aria-pressed="false">暂停跟随</button></header>
+        <div class="timeline" id="timeline"><p class="empty">等待事件。</p></div>
+      </section>
+      <section class="panel">
+        <header class="head"><h2>事件详情</h2><span class="caption mono" id="detailID">—</span></header>
+        <div class="detail" id="detail"><p class="muted">从时间线选择一个事件。</p></div>
+      </section>
+    </div>
+  </div>
+  <p id="network" hidden role="status"></p>
+</main>
+<script>
+(() => {
+  'use strict';
+  const get = (id) => document.getElementById(id);
+  const nodeDefs = {
+    discover_case: ['发现事件', .17, 48, true], load_case: ['加载案例', .17, 48, true], validate_event: ['验证事件', .50, 48],
+    verify_earnings: ['财报核验', .83, 48], investigate: ['调查与复评', .50, 135],
+    countercheck: ['反证审核', .83, 135], retrieve: ['派发与取证', .17, 225],
+    review: ['引用与证据审核', .50, 225], conclude: ['归因结论', .50, 315],
+    write_report: ['写出报告', .83, 315, true],
+    freeze_recovery: ['共享失败检查点', .50, 48, true], recovery_model: ['模型选择', .17, 135],
+    recovery_harness: ['Harness 恢复', .83, 135],
+  };
+  const kindLabels = {
+    run_started:'运行开始',run_finished:'运行完成',run_failed:'运行失败',
+    node_started:'节点开始',node_finished:'节点完成',node_failed:'节点失败',
+    tool_started:'工具派发',tool_finished:'工具返回',tool_failed:'工具失败',
+    discovery_progress:'发现进度',
+  };
+  const discoveryLabels = {
+    sec_company:'确认公司与代码', sec_filings:'查找 SEC 披露',
+    market_prices:'加载行情数据', assess_disclosure:'核对披露中的正面事实',
+  };
+  const state = {cursor:0, events:[], nodes:new Map(), calls:[], rounds:0, roundLimit:null, selected:null, following:true,
+                 startedAt:null, endedAt:null, status:'waiting', activeNode:null, lastNode:null, lastEdge:null,
+                 graph:null, closed:false, displayLabel:'等待运行信息'};
+  const graphNodes = new Map();
+  const eventButtons = new Map();
+  const stamp = new Intl.DateTimeFormat('zh-CN',{hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false});
+  const nodeName = (node) => nodeDefs[node]?.[0] || node || '运行';
+  const tone = (kind) => kind.endsWith('_failed') ? 'failed' : kind.endsWith('_started') ? 'running' : 'done';
+  const make = (tag, cls, text) => {
+    const element = document.createElement(tag);
+    if (cls) element.className = cls;
+    if (text !== undefined) element.textContent = text;
+    return element;
+  };
+  const textSafe = (text) => String(text).replace(/\bBearer\s+[\w.+/=-]+/gi,'Bearer [已隐藏]')
+    .replace(/((?:api[_-]?key|access[_-]?token|password|secret)\s*[:=]\s*)[^\s&,;]+/gi,'$1[已隐藏]')
+    .replace(/\bsk-[A-Za-z0-9_-]{12,}\b/g,'[已隐藏]');
+  function detailsText(details) {
+    return JSON.stringify(details, (key, value) => {
+      if (/(?:api[_-]?key|authorization|access[_-]?token|password|secret|cookie)/i.test(key)) return '[已隐藏]';
+      return typeof value === 'string' ? textSafe(value) : value;
+    }, 2);
+  }
+  for (const [id, [label, x, y, external]] of Object.entries(nodeDefs)) {
+    const button = make('button',`node${external ? ' external' : ''}`);
+    button.type = 'button';
+    button.dataset.node = id;
+    button.hidden = id === 'load_case' || id.includes('recovery');
+    button.style.left = `${x * 100}%`;
+    button.style.top = `${y}px`;
+    button.append(make('span','node-name',label),make('span','node-id',id),make('span','visit',''));
+    button.addEventListener('click', () => {
+      const visit = state.nodes.get(id);
+      if (visit) choose(visit.event, true);
+    });
+    get('graph').appendChild(button);
+    graphNodes.set(id,button);
+  }
+  function drawGraph() {
+    const canvas = get('edges');
+    const width = get('graph').clientWidth;
+    const ratio = window.devicePixelRatio || 1;
+    canvas.width = width * ratio;
+    canvas.height = get('graph').clientHeight * ratio;
+    const ctx = canvas.getContext('2d');
+    ctx.scale(ratio,ratio);
+    const links = state.graph ? new Map(state.graph.edges.map((edge)=>[`${edge.source}:${edge.target}`,edge])) : null;
+    const point = (id, side) => {
+      const [,x,y] = nodeDefs[id];
+      const button = graphNodes.get(id);
+      const w = button.offsetWidth/2;
+      const h = button.offsetHeight/2;
+      const offsets = {l:[-w,0],r:[w,0],t:[0,-h],b:[0,h]};
+      return [x*width+offsets[side][0], y+offsets[side][1]];
+    };
+    function edge(start,end,bends=[],conditional=false) {
+      if (links) {
+        const link=links.get(`${start[0]}:${end[0]}`);
+        if (!link) return;
+        conditional=link.conditional;
+      }
+      const points = [point(...start),...bends,point(...end)];
+      const active = state.activeNode === end[0] && state.lastEdge?.[0] === start[0];
+      const color = active ? '#7be6d7' : '#586780';
+      ctx.strokeStyle = color;
+      ctx.fillStyle = color;
+      ctx.lineWidth = active ? 2 : 1.4;
+      ctx.setLineDash(conditional ? [4,4] : []);
+      ctx.beginPath();
+      ctx.moveTo(...points[0]);
+      for (const p of points.slice(1)) ctx.lineTo(...p);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      const last = points[points.length-1];
+      const prev = points[points.length-2];
+      const a = Math.atan2(last[1]-prev[1],last[0]-prev[0]);
+      ctx.beginPath();
+      ctx.moveTo(...last);
+      ctx.lineTo(last[0]-6*Math.cos(a-.55),last[1]-6*Math.sin(a-.55));
+      ctx.lineTo(last[0]-6*Math.cos(a+.55),last[1]-6*Math.sin(a+.55));
+      ctx.closePath();ctx.fill();
+    }
+    edge(['discover_case','r'],['validate_event','l']);
+    if (links) {
+      edge(['load_case','r'],['validate_event','l']);
+      for (const entry of ['discover_case','load_case']) {
+        edge([entry,'l'],['write_report','b'],[[.02*width,48],[.02*width,353],[.83*width,353]]);
+      }
+    }
+    edge(['validate_event','r'],['verify_earnings','l'],[],true);
+    edge(['verify_earnings','b'],['investigate','t'],[[.83*width,91],[.50*width,91]],true);
+    edge(['validate_event','b'],['investigate','t']);
+    edge(['investigate','r'],['countercheck','l'],[],true);
+    edge(['countercheck','b'],['retrieve','t'],[[.83*width,181],[.17*width,181]],true);
+    edge(['investigate','l'],['retrieve','t'],[[.17*width,135],[.17*width,168]],true);
+    edge(['retrieve','t'],['investigate','l'],[[.17*width,168],[.33*width,168],[.33*width,135]],true);
+    edge(['investigate','b'],['review','t'],[],true);
+    edge(['countercheck','b'],['review','r'],[[.83*width,225]],true);
+    edge(['retrieve','r'],['review','l'],[],true);
+    edge(['validate_event','l'],['review','t'],[[.335*width,48],[.335*width,189],[.50*width,189]],true);
+    edge(['review','b'],['conclude','t']);
+    edge(['conclude','r'],['write_report','l']);
+    if (links) {
+      edge(['freeze_recovery','b'],['recovery_model','t'],[[.50*width,92],[.17*width,92]]);
+      edge(['freeze_recovery','b'],['recovery_harness','t'],[[.50*width,92],[.83*width,92]]);
+      edge(['recovery_model','b'],['write_report','l'],[[.17*width,315]]);
+      edge(['recovery_harness','b'],['write_report','t']);
+    }
+  }
+  if ('ResizeObserver' in window) new ResizeObserver(drawGraph).observe(get('graph'));
+  else window.addEventListener('resize',drawGraph);
+  drawGraph();
+
+  function eventMeta(event) {
+    const kind = kindLabels[event.kind] || event.kind;
+    const label = event.kind === 'discovery_progress' ? discoveryLabels[event.label] || event.label : event.label;
+    const subject = label || (event.node ? nodeName(event.node) : '');
+    return textSafe(subject ? `${kind} · ${subject}` : kind);
+  }
+  function setFollow(following) {
+    state.following = following;
+    get('follow').setAttribute('aria-pressed',String(!following));
+    get('follow').textContent = following ? '暂停跟随' : '恢复跟随';
+    if (following && state.events.length) choose(state.events[state.events.length-1]);
+  }
+  function choose(event, manual=false) {
+    if (manual) setFollow(false);
+    const old = eventButtons.get(state.selected?.id);
+    if (old) { old.classList.remove('selected'); old.setAttribute('aria-pressed','false'); }
+    state.selected = event;
+    const button = eventButtons.get(event.id);
+    if (button) {
+      button.classList.add('selected');
+      button.setAttribute('aria-pressed','true');
+      const list = get('timeline');
+      const target = button.getBoundingClientRect(), viewport = list.getBoundingClientRect();
+      if (target.top < viewport.top || target.bottom > viewport.bottom) list.scrollTop += target.top - viewport.top - 4;
+    }
+    get('detailID').textContent = `#${event.id}`;
+    const area = get('detail');
+    area.replaceChildren(make('p','title',eventMeta(event)),make('p','mono',
+      `${stamp.format(event.ts*1000)} · ${event.kind}${event.node ? ` · ${event.node}` : ''}${event.round ? ` · 第 ${event.round} 轮` : ''}`));
+    if (event.details && Object.keys(event.details).length) area.append(make('pre','',detailsText(event.details)));
+  }
+  get('follow').addEventListener('click',() => setFollow(!state.following));
+
+  function accept(event) {
+    const kind = event.kind;
+    const data = event.details || {};
+    if (kind === 'run_started') {
+      if (data.company || data.ticker) {
+        state.displayLabel = textSafe([data.company || data.ticker,data.date || data.target_date].filter(Boolean).join(' · '));
+      } else if (event.label) state.displayLabel = textSafe(event.label);
+      const limit = data.max_rounds ?? data.round_limit;
+      if (Number.isInteger(limit)) state.roundLimit = limit;
+    }
+    if (kind === 'node_finished' && event.node === 'load_case' && data.ticker) {
+      state.displayLabel = textSafe(data.ticker);
+    }
+    if (kind === 'run_finished' || kind === 'run_failed') state.endedAt = event.ts;
+    if (kind === 'node_started' && event.node === 'retrieve') state.rounds++;
+    event.round = Number.isInteger(data.round) && data.round > 0 ? data.round : state.rounds;
+    if (kind.startsWith('node_') && event.node) {
+      const prior = state.nodes.get(event.node);
+      state.nodes.set(event.node,{event,tone:tone(kind),visits:(prior?.visits || 0)+(kind==='node_started' ? 1 : 0)});
+      if (kind==='node_started') {
+        const from = data.from_node || state.lastNode;
+        state.lastEdge=from ? [from,event.node] : null;
+        state.activeNode=event.node;
+      }
+      else if (state.activeNode===event.node) state.activeNode=null;
+      state.lastNode = event.node;
+    }
+    if (kind.startsWith('tool_')) {
+      const request = data.request || {};
+      const name = textSafe(data.tool || data.tool_name || request.tool || event.label || '取证工具');
+      const key = data.request_id || data.call_id || request.id || data.id || null;
+      const query = data.query || request.query || '';
+      let call;
+      if (kind !== 'tool_started') {
+        const open = state.calls.filter((item) => item.status==='running');
+        call = open.find((item) => key && item.key===key)
+          || [...open].reverse().find((item) => item.name===name) || open[open.length-1];
+      }
+      if (!call) {
+        call={name,key,query:textSafe(query),round:event.round,startedAt:event.ts};
+        state.calls.push(call);
+      }
+      call.event = event;
+      call.status = tone(kind);
+      if (kind !== 'tool_started') {
+        const output = data.tool_result || data.output || data.result;
+        const count = data.evidence_count ?? data.new_evidence_count ?? data.evidence_ids?.length;
+        call.outcome = [data.status ?? (typeof output === 'string' ? output : output?.status),
+                        Number.isInteger(count) ? `${count} 条证据` : ''].filter(Boolean).map(textSafe).join(' · ');
+      }
+    }
+    if (!state.events.length) get('timeline').replaceChildren();
+    state.events.push(event);
+    const button = make('button','event');
+    button.type = 'button';
+    button.dataset.tone = tone(kind);
+    button.setAttribute('aria-pressed','false');
+    const desc = make('span');
+    desc.append(make('span','name',eventMeta(event)),make('span','sub',
+      [event.node, event.round ? `第 ${event.round} 轮` : ''].filter(Boolean).join(' · ')));
+    button.append(make('span','dot'),desc,make('span','mono time',stamp.format(event.ts*1000)));
+    button.addEventListener('click',() => choose(event,true));
+    get('timeline').appendChild(button);
+    eventButtons.set(event.id,button);
+  }
+  function showTools() {
+    get('toolCount').textContent=state.calls.length;
+    get('toolSubtitle').textContent=state.calls.length ? `${state.calls.filter((row)=>row.status==='running').length} 个执行中` : '等待派发';
+    if (!state.calls.length) return;
+    const fragment=document.createDocumentFragment();
+    for (const call of [...state.calls].reverse()) {
+      const row=make('div','tool-row');
+      const action=make('button','tool-link');
+      action.type='button';
+      action.append(make('span','tool-name',call.name));
+      if (call.query) action.append(make('span','tool-query',call.query));
+      if (call.outcome) action.append(make('span','tool-query',` · ${call.outcome}`));
+      action.addEventListener('click',() => choose(call.event,true));
+      const chip=make('span','chip');
+      chip.dataset.tone=call.status;
+      const seconds = Math.max(0,call.event.details?.duration ?? call.event.ts-call.startedAt);
+      const status = {running:'执行中',done:'已返回',failed:'失败'}[call.status];
+      chip.append(make('span','dot'),make('span','',`${status}${call.status==='running' ? '' : ` · ${seconds.toFixed(2)}s`}`));
+      row.append(make('span','tiny',call.round ? `第 ${call.round} 轮` : '初始阶段'),action,chip);
+      fragment.appendChild(row);
+    }
+    get('tools').replaceChildren(fragment);
+  }
+  function showState() {
+    const statusLabels={waiting:'正在连接',running:'运行中',succeeded:'已完成',failed:'失败'};
+    get('runStatus').dataset.status=state.status;
+    get('statusText').textContent=statusLabels[state.status] || state.status;
+    get('closeViewer').disabled=state.closed || !['succeeded','failed'].includes(state.status);
+    get('runLabel').textContent=state.displayLabel;
+    get('currentNode').textContent=state.lastNode ? nodeName(state.activeNode || state.lastNode) : '—';
+    get('roundValue').textContent=state.roundLimit === null ? state.rounds : `${state.rounds} / ${state.roundLimit}`;
+    get('eventCount').textContent=`${state.events.length} 个事件`;
+    for (const [id,button] of graphNodes) {
+      const visit=state.nodes.get(id);
+      button.hidden=state.graph ? !state.graph.nodes.includes(id) : id==='load_case' || id.includes('recovery');
+      button.dataset.tone=visit?.tone || 'idle';
+      button.querySelector('.visit').textContent=visit?.visits > 1 ? `×${visit.visits}` : '';
+    }
+    showTools();drawGraph();
+    if (state.following && state.events.length) choose(state.events[state.events.length-1]);
+  }
+  function showElapsed() {
+    if (!state.startedAt) return;
+    const tenths=Math.floor(Math.max(0,(state.endedAt ?? Date.now()/1000)-state.startedAt)*10);
+    const minutes=Math.floor(tenths/600);
+    const remainder=((tenths%600)/10).toFixed(1).padStart(4,'0');
+    get('elapsed').textContent=`${String(minutes).padStart(2,'0')}:${remainder}`;
+  }
+  async function poll() {
+    if (state.closed) return;
+    let delay=400;
+    try {
+      const response=await fetch(`/api/events?after=${state.cursor}`,{cache:'no-store'});
+      if (!response.ok) throw new Error('HTTP '+response.status);
+      const packet=await response.json();
+      if (!Array.isArray(packet.events)) throw new Error('Invalid events');
+      if (state.closed) return;
+      get('network').hidden=true;
+      const priorStatus=state.status;
+      if (['running','succeeded','failed'].includes(packet.status)) state.status=packet.status;
+      if (Number.isFinite(packet.started_at)) state.startedAt=packet.started_at;
+      if (Number.isFinite(packet.finished_at)) state.endedAt=packet.finished_at;
+      const graph = packet.graph;
+      const graphChanged = graph && Array.isArray(graph.nodes) && Array.isArray(graph.edges)
+        && JSON.stringify(state.graph) !== JSON.stringify(graph);
+      if (graphChanged) state.graph=graph;
+      let received=0;
+      for (const event of [...packet.events].sort((a,b)=>a.id-b.id)) {
+        if (!Number.isInteger(event.id) || event.id<=state.cursor || !Number.isFinite(event.ts) || typeof event.kind!=='string') continue;
+        state.cursor=event.id;
+        accept(event);
+        received++;
+      }
+      if (state.status!=='running' && state.status!=='waiting' && state.endedAt===null) {
+        state.endedAt=state.events[state.events.length-1]?.ts ?? Date.now()/1000;
+      }
+      if (received || priorStatus!==state.status || graphChanged) showState();
+      showElapsed();
+      if (!received && ['succeeded','failed'].includes(state.status)) return;
+    } catch {
+      if (state.closed) return;
+      get('network').textContent='暂时无法连接到运行进程，正在重试。';
+      get('network').hidden=false;
+      delay=1200;
+    }
+    window.setTimeout(poll,delay);
+  }
+  get('closeViewer').addEventListener('click',async () => {
+    if (state.closed || !['succeeded','failed'].includes(state.status)) return;
+    const button=get('closeViewer');
+    button.disabled=true;
+    button.textContent='正在关闭…';
+    try {
+      const response=await fetch('/api/close',{method:'POST',keepalive:true});
+      if (!response.ok) throw new Error('HTTP '+response.status);
+      state.closed=true;
+      button.textContent='服务已关闭';
+      get('network').textContent='本地服务已关闭。当前快照保留在此页。';
+    } catch {
+      button.disabled=false;
+      button.textContent='关闭查看器';
+      get('network').textContent='无法关闭查看器，请重试。';
+    }
+    get('network').hidden=false;
+  });
+  window.setInterval(showElapsed,150);
+  poll();
+})();
+</script>
+</html>

@@ -1,0 +1,16 @@
+{
+  "universe": {
+    "AAPL": "XLK", "ADBE": "XLK", "AMD": "SOXX", "AMZN": "XLY",
+    "AVGO": "SOXX", "GM": "XLY", "GOOGL": "XLC", "LULU": "XLY",
+    "META": "XLC", "MSFT": "XLK", "NFLX": "XLC", "NVDA": "SOXX",
+    "ORCL": "XLK", "TGT": "XLY", "TSLA": "XLY", "UNH": "XLV",
+    "UPS": "XLI", "WMT": "XLP"
+  },
+  "start": "2024-04-01",
+  "end": "2026-03-31",
+  "holdout_from": "2025-07-01",
+  "min_drop": 0.05,
+  "holding_sessions": 5,
+  "signal_delay_minutes": 30,
+  "round_trip_bps": 20
+}

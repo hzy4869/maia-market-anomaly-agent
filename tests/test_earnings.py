@@ -109,6 +109,36 @@ class EarningsVerificationTests(unittest.TestCase):
         self.assertEqual(checks[0]["status"], "miss")
         self.assertEqual(checks[0]["estimate"]["period_quote"], "q3-fy2025")
 
+    def test_partial_quarter_uses_unambiguous_same_source_anchor(self):
+        actual = self.actual.model_copy(update={
+            "title": "Third Quarter and Fiscal Year 2025 Results",
+            "text": "Third Quarter total revenue was $22.496 billion.",
+        })
+        preview = self.preview.model_copy(update={
+            "title": "Analyst preview", "period_context": ["q3-fy2025"],
+            "text": "Analysts expect total revenue of $22.74 billion for the fiscal third quarter.",
+        })
+        extraction = EarningsExtraction(figures=[
+            self.figures[0].model_copy(update={"period_quote": "Third Quarter", "quote": actual.text,
+                                                "label": "total revenue", "amount": "$22.496 billion",
+                                                "table_header": None}),
+            self.figures[1].model_copy(update={"period_quote": "fiscal third quarter", "quote": preview.text}),
+        ])
+        checks = compare_earnings(self.case, [actual, preview], extraction)["checks"]
+        self.assertEqual(checks[0]["status"], "miss")
+        self.assertEqual(checks[0]["actual"]["period_quote"], "Third Quarter and Fiscal Year 2025")
+        self.assertEqual(checks[0]["estimate"]["period_quote"], "q3-fy2025")
+
+        for markers in ([], ["Q3 FY2024"], ["Q3 FY2024", "Q3 FY2025"], ["Q2 FY2025"]):
+            with self.subTest(markers=markers):
+                changed = preview.model_copy(update={"period_context": markers})
+                result = compare_earnings(self.case, [actual, changed], extraction)
+                self.assertNotIn("difference", result["checks"][0])
+                if markers == ["Q3 FY2024"]:
+                    self.assertEqual(result["checks"][0]["status"], "period_mismatch")
+                else:
+                    self.assertEqual(result["rejected"][0]["reason"], "unverified_fiscal_quarter")
+
     def test_graph_passes_compared_figures_and_renders_step(self):
         fixtures = self.figures
 

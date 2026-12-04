@@ -102,6 +102,8 @@ def render_steps(state: State | None = None, discovery: dict | None = None) -> s
                     if result["condition"]:
                         details.append(f"  - Condition: {result['condition']}")
                     details.append(f"  - Why search: {result['reason']} · Retrieved: {evidence}")
+                    if matched := result.get("matched_filing_ids"):
+                        details.append(f"  - Issuer filing passages matched to the market reaction: {', '.join(matched)}")
                     if output := result.get("tool_result"):
                         details.append(f"  - Tool outcome: **{output['status']}**")
                         if output.get("reason"):
@@ -270,16 +272,40 @@ def render_report(state: State, model: str | None = None, discovery: dict | None
         lines += ["## Conclusion", ""]
         if conclusion.hypothesis_id:
             lines += [f"**Best-supported hypothesis: {conclusion.hypothesis_id}**", ""]
+            rows = state.get("attribution", {}).get("candidates", [])
+            if leading := next((row for row in rows if row["hypothesis_id"] == conclusion.hypothesis_id), None):
+                lines += [leading["mechanism"], ""]
         lines += [conclusion.summary, ""]
         if conclusion.status == "inconclusive":
             lines.append("**Causal assessment: Inconclusive.**")
         elif conclusion.status == "leading":
-            lines.append("**Causal assessment: Provisional lead; causation is unverified.**")
+            lines.append("**Causal assessment: Evidence favors this explanation.**")
         if conclusion.evidence_ids:
             lines.append(f"Evidence: {', '.join(conclusion.evidence_ids)}")
         if conclusion.key_gap:
             lines.append(f"Key evidence gap: {conclusion.key_gap}")
         lines.append("")
+    if (attribution := state.get("attribution")) and attribution["candidates"]:
+        lines += ["## Attribution checks", ""]
+        strength = {3: "Issuer fact and independent market interpretation", 2: "Market interpretation",
+                    1: "Disclosure or contextual evidence", 0: "Unresolved"}
+        for row in attribution["candidates"]:
+            lines.extend((f"### {row['hypothesis_id']} · {row['mechanism']}", "", f"{strength[row['strength']]}.", ""))
+            for key, label in (("issuer_facts", "Issuer"), ("market_reactions", "Market reaction"),
+                               ("conflicting_observations", "Conflicting observation"),
+                               ("other_observations", "Observation from a different scope")):
+                for span in row[key]:
+                    lines.append(f"- **{label}** [{span['evidence_id']}] “{span['quote']}”")
+            for pair in row["mismatched_pairs"]:
+                issuer = ", ".join(pair["issuer_measures"]) or "measure unspecified"
+                market = ", ".join(pair["market_measures"]) or "measure unspecified"
+                lines.append(f"- **Unmatched scopes** [{pair['issuer_id']}] {issuer} "
+                             f"({pair['issuer_horizon'] or 'period unspecified'}) · "
+                             f"[{pair['market_id']}] {market} ({pair['market_horizon'] or 'period unspecified'})")
+            for pair in row.get("unconfirmed_pairs", []):
+                lines.append(f"- **Pair review did not confirm support** [{pair['issuer_id']}] · "
+                             f"[{pair['market_id']}] {pair['reason']}")
+            lines.append("")
     if discovery:
         lines += [render_discovery(discovery), ""]
     if not m["price_declined"]:

@@ -18,7 +18,7 @@ class ReplayTests(unittest.TestCase):
         self.tape = ReplayTape(case=self.case, actions=[
             ReplayAction(id="outage", request=SearchRequest(query="Try the news source", reason="Probe",
                                                            tool="market_commentary"),
-                         evidence=[], result={"status": "unavailable"}),
+                         evidence=[], result={"status": "unavailable", "preview_sources": [{"id": "raw"}]}),
             ReplayAction(id="backup", request=SearchRequest(query="Use the archived results", reason="Fallback"),
                          evidence=[self.evidence]),
         ])
@@ -64,6 +64,7 @@ class ReplayTests(unittest.TestCase):
         }
         target = EvidenceTarget(question="Exact expected cost available", evidence_ids={"FROZEN-EVIDENCE"})
         outcome = score_run(self.tape, [target], state)
+        self.assertEqual(rows[0]["tool_result"], {"status": "unavailable"})
         self.assertEqual(outcome["first_target_step"], 2)
         self.assertTrue(outcome["recovered_after_outage"])
         self.assertEqual(outcome["attainable_targets"], 1)
